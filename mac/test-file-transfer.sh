@@ -52,8 +52,6 @@ scp_opts=("${ssh_opts[@]}")
 remote_dir=".moonlight-clipboard-sync"
 remote_windows_zip="${remote_dir}/windows-to-mac.zip"
 remote_windows_tmp="${remote_dir}/windows-to-mac.tmp.zip"
-remote_windows_zip_cmd="${remote_dir}\\windows-to-mac.zip"
-remote_windows_tmp_cmd="${remote_dir}\\windows-to-mac.tmp.zip"
 
 expand_mac_path() {
   local value="$1"
@@ -288,12 +286,12 @@ cleanup_windows_self_test_files() {
 
 remove_windows_fallback_zip() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_windows_zip_cmd}\" \"${remote_windows_tmp_cmd}\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_windows_zip}', '${remote_windows_tmp}' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 windows_fallback_zip_exists() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if exist \"${remote_windows_zip_cmd}\" (exit 0) else (exit 1)" >/dev/null 2>&1
+    "powershell.exe -NoProfile -NonInteractive -Command \"if (Test-Path -LiteralPath '${remote_windows_zip}') { exit 0 } else { exit 1 }\"" >/dev/null 2>&1
 }
 
 sync_service_running() {
@@ -315,10 +313,10 @@ wait_for_windows_fallback_zip_absent() {
 upload_windows_fallback_zip() {
   local zip_path="$1"
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null
+    "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null
   scp "${scp_opts[@]}" "$zip_path" "${WINDOWS_SSH}:${remote_windows_tmp}" >/dev/null
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c move /Y \"${remote_windows_tmp_cmd}\" \"${remote_windows_zip_cmd}\" >nul"
+    "powershell.exe -NoProfile -NonInteractive -Command \"Move-Item -LiteralPath '${remote_windows_tmp}' -Destination '${remote_windows_zip}' -Force\""
 }
 
 verify_windows_agent_settings() {
@@ -348,7 +346,7 @@ verify_windows_agent_settings() {
 
 verify_windows_agent_file_drop_export_guard() {
   local script encoded output
-  script="\$ErrorActionPreference = 'Stop'; \$dir = Join-Path \$env:USERPROFILE '.moonlight-clipboard-sync'; \$agent = Join-Path \$dir 'windows-clipboard-agent.ps1'; \$env:MOONLIGHT_AGENT_LOAD_ONLY = 'yes'; . \$agent; \$ErrorActionPreference = 'Stop'; \$root = Join-Path \$dir ('agent-export-guard-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path \$root | Out-Null; try { \$valid = Join-Path \$root 'valid.txt'; \$missing = Join-Path \$root 'missing.txt'; \$payload = Join-Path \$root 'broken-payload'; \$validPayload = Join-Path \$root 'valid-payload'; Set-Content -LiteralPath \$valid -Value 'valid windows file drop item' -Encoding UTF8; New-Item -ItemType Directory -Force -Path \$payload, \$validPayload | Out-Null; \$brokenResult = Export-FileDropPathsPayload \$payload @(\$valid, \$missing); if (\$null -ne \$brokenResult) { Write-Output 'broken_result_not_null'; exit 1 }; if (Test-Path -LiteralPath (Join-Path \$payload 'manifest.json')) { Write-Output 'broken_manifest_written'; exit 1 }; if (Test-Path -LiteralPath (Join-Path \$payload 'files')) { Write-Output 'broken_partial_files_left'; exit 1 }; \$validResult = Export-FileDropPathsPayload \$validPayload @(\$valid); if (\$null -eq \$validResult -or \$validResult.kind -ne 'files' -or @(\$validResult.files).Count -ne 1) { Write-Output 'valid_result_missing'; exit 1 }; Write-Output 'file_drop_export_guard=ok' } finally { Remove-Item -LiteralPath \$root -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item Env:MOONLIGHT_AGENT_LOAD_ONLY -ErrorAction SilentlyContinue }"
+  script="\$ErrorActionPreference = 'Stop'; \$dir = Join-Path \$env:USERPROFILE '.moonlight-clipboard-sync'; \$agent = Join-Path \$dir 'windows-clipboard-agent.ps1'; \$env:MOONLIGHT_AGENT_LOAD_ONLY = 'yes'; . \$agent; \$ErrorActionPreference = 'Stop'; \$root = Join-Path \$dir ('agent-export-guard-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Force -Path \$root | Out-Null; \$script:windowsFileClipboardFailureState = Join-Path \$root 'failure-state.txt'; try { \$valid = Join-Path \$root 'valid.txt'; \$missing = Join-Path \$root 'missing.txt'; \$payload = Join-Path \$root 'broken-payload'; \$validPayload = Join-Path \$root 'valid-payload'; Set-Content -LiteralPath \$valid -Value 'valid windows file drop item' -Encoding UTF8; New-Item -ItemType Directory -Force -Path \$payload, \$validPayload | Out-Null; \$brokenResult = Export-FileDropPathsPayload \$payload @(\$valid, \$missing); if (\$null -ne \$brokenResult) { Write-Output 'broken_result_not_null'; exit 1 }; if (Test-Path -LiteralPath (Join-Path \$payload 'manifest.json')) { Write-Output 'broken_manifest_written'; exit 1 }; if (Test-Path -LiteralPath (Join-Path \$payload 'files')) { Write-Output 'broken_partial_files_left'; exit 1 }; \$validResult = Export-FileDropPathsPayload \$validPayload @(\$valid); if (\$null -eq \$validResult -or \$validResult.kind -ne 'files' -or @(\$validResult.files).Count -ne 1) { Write-Output 'valid_result_missing'; exit 1 }; Write-Output 'file_drop_export_guard=ok' } finally { Remove-Item -LiteralPath \$root -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item Env:MOONLIGHT_AGENT_LOAD_ONLY -ErrorAction SilentlyContinue }"
   encoded="$(printf '%s' "$script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
   if ! output="$(
     ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
@@ -375,7 +373,8 @@ $env:MOONLIGHT_AGENT_LOAD_ONLY = 'yes'
 . $agent
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $dir ('agent-export-failure-state-' + [guid]::NewGuid().ToString('N'))
-$statePath = Join-Path $dir 'windows-file-clipboard-failure-state.txt'
+$statePath = Join-Path $root 'failure-state.txt'
+$script:windowsFileClipboardFailureState = Join-Path $root 'failure-state.txt'
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
     $script:logFile = Join-Path $root 'agent.log'
@@ -853,12 +852,12 @@ write_stale_windows_mac_tmp_zip() {
 
 windows_mac_tmp_zip_exists() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if exist \"${remote_dir}\\mac-to-windows.zip.tmp\" (exit 0) else (exit 1)" >/dev/null 2>&1
+    "powershell.exe -NoProfile -NonInteractive -Command \"if (Test-Path -LiteralPath '${remote_dir}/mac-to-windows.zip.tmp') { exit 0 } else { exit 1 }\"" >/dev/null 2>&1
 }
 
 windows_mac_zip_exists() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if exist \"${remote_dir}\\mac-to-windows.zip\" (exit 0) else (exit 1)" >/dev/null 2>&1
+    "powershell.exe -NoProfile -NonInteractive -Command \"if (Test-Path -LiteralPath '${remote_dir}/mac-to-windows.zip') { exit 0 } else { exit 1 }\"" >/dev/null 2>&1
 }
 
 wait_for_windows_mac_zip_absent() {
@@ -876,15 +875,15 @@ wait_for_windows_mac_zip_absent() {
 upload_windows_mac_zip() {
   local zip_path="$1"
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null
+    "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null
   scp "${scp_opts[@]}" "$zip_path" "${WINDOWS_SSH}:${remote_dir}/mac-to-windows.zip.tmp" >/dev/null
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c move /Y \"${remote_dir}\\mac-to-windows.zip.tmp\" \"${remote_dir}\\mac-to-windows.zip\" >nul"
+    "powershell.exe -NoProfile -NonInteractive -Command \"Move-Item -LiteralPath '${remote_dir}/mac-to-windows.zip.tmp' -Destination '${remote_dir}/mac-to-windows.zip' -Force\""
 }
 
 remove_windows_mac_upload_artifacts() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_dir}\\mac-to-windows.zip\" \"${remote_dir}\\mac-to-windows.zip.tmp\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_dir}/mac-to-windows.zip', '${remote_dir}/mac-to-windows.zip.tmp' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 write_stale_windows_receive_opener_script() {
@@ -897,12 +896,12 @@ write_stale_windows_receive_opener_script() {
 
 windows_receive_opener_test_script_exists() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c if exist \"${remote_dir}\\moonlight-open-windows-receive-stale-test.ps1\" (exit 0) else (exit 1)" >/dev/null 2>&1
+    "powershell.exe -NoProfile -NonInteractive -Command \"if (Test-Path -LiteralPath '${remote_dir}/moonlight-open-windows-receive-stale-test.ps1') { exit 0 } else { exit 1 }\"" >/dev/null 2>&1
 }
 
 remove_windows_receive_opener_test_script() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_dir}\\moonlight-open-windows-receive-stale-test.ps1\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_dir}/moonlight-open-windows-receive-stale-test.ps1' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 write_windows_import_state_with_b64_path() {

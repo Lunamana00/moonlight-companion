@@ -323,7 +323,7 @@ main() {
       ;;
   esac
 
-  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "cmd.exe /c echo ssh-ok" >/dev/null; then
+  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null; then
     echo "Passwordless SSH to ${WINDOWS_SSH} failed. Run Setup Moonlight Clipboard SSH first." >&2
     exit 1
   fi

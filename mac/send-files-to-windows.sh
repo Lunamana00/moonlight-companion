@@ -32,14 +32,9 @@ log_path="${MOONLIGHT_CLIPBOARD_LOG:-${HOME}/Library/Logs/moonlight-clipboard-sy
 remote_dir=".moonlight-clipboard-sync"
 remote_mac_zip="${remote_dir}/mac-to-windows.zip"
 remote_mac_tmp="${remote_dir}/mac-to-windows.zip.tmp"
-remote_mac_zip_cmd="${remote_dir}\\mac-to-windows.zip"
-remote_mac_tmp_cmd="${remote_dir}\\mac-to-windows.zip.tmp"
 remote_direct_zip="${remote_dir}/mac-to-windows-direct.zip"
 remote_direct_tmp="${remote_dir}/mac-to-windows-direct.zip.tmp"
 remote_direct_script="${remote_dir}/mac-to-windows-direct.ps1"
-remote_direct_zip_cmd="${remote_dir}\\mac-to-windows-direct.zip"
-remote_direct_tmp_cmd="${remote_dir}\\mac-to-windows-direct.zip.tmp"
-remote_direct_script_cmd="${remote_dir}\\mac-to-windows-direct.ps1"
 
 ssh_opts=(
   -q
@@ -432,7 +427,7 @@ zip_payload() {
 
 cleanup_remote_mac_tmp() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_mac_tmp_cmd}\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_mac_tmp}' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 ensure_helpers() {
@@ -473,13 +468,13 @@ send_zip() {
   fi
 
   progress "Uploading payload over SSH fallback."
-  ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null
+  ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null
   cleanup_remote_mac_tmp
   if ! scp "${scp_opts[@]}" "$zip_path" "${WINDOWS_SSH}:${remote_mac_tmp}" >/dev/null; then
     cleanup_remote_mac_tmp
     return 1
   fi
-  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "cmd.exe /c move /Y \"${remote_mac_tmp_cmd}\" \"${remote_mac_zip_cmd}\" >nul"; then
+  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"Move-Item -LiteralPath '${remote_mac_tmp}' -Destination '${remote_mac_zip}' -Force\""; then
     cleanup_remote_mac_tmp
     return 1
   fi
@@ -493,7 +488,7 @@ send_direct_to_windows_receive_folder() {
   script_path="${tmp_dir}/mac-to-windows-direct.ps1"
 
   progress "Uploading oversized payload directly to the Windows receive folder."
-  ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null
+  ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null
   cleanup_remote_direct_artifacts
   if ! scp "${scp_opts[@]}" "$zip_path" "${WINDOWS_SSH}:${remote_direct_tmp}" >/dev/null; then
     cleanup_remote_direct_artifacts
@@ -725,7 +720,7 @@ try {
     Remove-Item -LiteralPath \$payloadDir -Recurse -Force
   }
   New-Item -ItemType Directory -Force -Path \$payloadDir | Out-Null
-  [System.IO.Compression.ZipFile]::ExtractToDirectory(\$zipPath, \$payloadDir)
+  [System.IO.Compression.ZipFile]::ExtractToDirectory(\$zipPath, \$payloadDir, [System.Text.Encoding]::UTF8)
   \$manifest = Get-Content -LiteralPath (Join-Path \$payloadDir "manifest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
   if (\$manifest.kind -ne "files" -or \$null -eq \$manifest.files) {
     throw "direct receive-folder transfer only supports file payloads"
@@ -797,7 +792,7 @@ POWERSHELL
   set +e
   state="$(
     ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-      "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${remote_direct_script_cmd}" 2>&1
+      "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${remote_direct_script}" 2>&1
   )"
   ssh_status=$?
   set -e
@@ -811,12 +806,12 @@ POWERSHELL
 
 cleanup_remote_direct_script() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_direct_script_cmd}\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_direct_script}' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 cleanup_remote_direct_artifacts() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_direct_zip_cmd}\" \"${remote_direct_tmp_cmd}\" \"${remote_direct_script_cmd}\" \"${remote_dir}\\direct-clipboard-request.txt\" \"${remote_dir}\\direct-clipboard-response.txt\" 2>nul & rmdir /S /Q \"${remote_dir}\\direct-mac-payload\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_direct_zip}', '${remote_direct_tmp}', '${remote_direct_script}', '${remote_dir}/direct-clipboard-request.txt', '${remote_dir}/direct-clipboard-response.txt', '${remote_dir}/direct-mac-payload' -Recurse -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 if [[ "$(normalize_yes_no "${MOONLIGHT_SEND_FILES_ACK_PATH_STATE_SELF_TEST:-no}")" == "yes" ]]; then

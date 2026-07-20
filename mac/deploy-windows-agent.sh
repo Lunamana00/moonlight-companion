@@ -158,7 +158,10 @@ POWERSHELL
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded"
 }
 
-ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "cmd.exe /c if not exist .moonlight-clipboard-sync mkdir .moonlight-clipboard-sync" >/dev/null
+mkdir_script='$ErrorActionPreference = "Stop"; $dir = Join-Path $env:USERPROFILE ".moonlight-clipboard-sync"; New-Item -ItemType Directory -Force -Path $dir | Out-Null'
+mkdir_encoded="$(printf '%s' "$mkdir_script" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
+  "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${mkdir_encoded}" >/dev/null
 write_windows_agent_settings
 scp "${scp_opts[@]}" "${repo_dir}/windows/windows-clipboard-agent.ps1" "${WINDOWS_SSH}:.moonlight-clipboard-sync/windows-clipboard-agent.ps1" >/dev/null
 scp "${scp_opts[@]}" "${repo_dir}/windows/start-windows-clipboard-agent.cmd" "${WINDOWS_SSH}:.moonlight-clipboard-sync/start-windows-clipboard-agent.cmd" >/dev/null

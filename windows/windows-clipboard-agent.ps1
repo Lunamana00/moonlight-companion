@@ -1364,7 +1364,7 @@ function Compress-Payload($payloadDir, $zipPath, $tmpZipPath) {
 
 function Expand-Payload($zipPath, $payloadDir) {
     Clear-Directory $payloadDir
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $payloadDir)
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $payloadDir, [System.Text.Encoding]::UTF8)
 }
 
 function Start-ClipboardTcpListener($port) {

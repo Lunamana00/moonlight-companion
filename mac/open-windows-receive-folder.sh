@@ -239,22 +239,21 @@ POWERSHELL
 
 script_tmp="$(mktemp "${TMPDIR:-/tmp}/moonlight-open-windows-receive.XXXXXX.ps1")"
 remote_script="${remote_dir}/moonlight-open-windows-receive-$$-$RANDOM.ps1"
-remote_script_cmd="${remote_script//\//\\}"
 cleanup_remote_script() {
   rm -f "$script_tmp"
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "cmd.exe /c del /Q \"${remote_script_cmd}\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_script}' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 trap cleanup_remote_script EXIT
 
 printf '\xef\xbb\xbf%s' "$script" > "$script_tmp"
 ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-  "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null
+  "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null
 cleanup_stale_remote_scripts
 scp "${scp_opts[@]}" "$script_tmp" "${WINDOWS_SSH}:${remote_script}" >/dev/null
 remote_output="$(
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"${remote_script_cmd}\""
+    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"${remote_script}\""
 )"
 open_result="$(printf '%s\n' "$remote_output" | awk -F= '$1 == "MOONLIGHT_OPEN_RESULT" {sub(/\r$/, "", $2); print $2; exit}')"
 

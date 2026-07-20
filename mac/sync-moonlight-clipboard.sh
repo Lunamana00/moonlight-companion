@@ -54,8 +54,6 @@ windows_file_clipboard_failure_state="${MOONLIGHT_WINDOWS_FILE_CLIPBOARD_FAILURE
 remote_dir=".moonlight-clipboard-sync"
 remote_mac_zip="${remote_dir}/mac-to-windows.zip"
 remote_mac_tmp="${remote_dir}/mac-to-windows.zip.tmp"
-remote_mac_zip_cmd="${remote_dir}\\mac-to-windows.zip"
-remote_mac_tmp_cmd="${remote_dir}\\mac-to-windows.zip.tmp"
 remote_windows_zip="${remote_dir}/windows-to-mac.zip"
 remote_windows_file_clipboard_failure_state="${remote_dir}/windows-file-clipboard-failure-state.txt"
 
@@ -530,7 +528,7 @@ unzip_payload() {
 
 cleanup_remote_mac_tmp() {
   ssh "${ssh_opts[@]}" "$remote" \
-    "cmd.exe /c del /Q \"${remote_mac_tmp_cmd}\" 2>nul" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_mac_tmp}' -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 upload_to_windows() {
@@ -552,7 +550,7 @@ upload_to_windows() {
     cleanup_remote_mac_tmp
     return 1
   fi
-  if ! ssh "${ssh_opts[@]}" "$remote" "cmd.exe /c move /Y \"${remote_mac_tmp_cmd}\" \"${remote_mac_zip_cmd}\" >nul"; then
+  if ! ssh "${ssh_opts[@]}" "$remote" "powershell.exe -NoProfile -NonInteractive -Command \"Move-Item -LiteralPath '${remote_mac_tmp}' -Destination '${remote_mac_zip}' -Force\""; then
     cleanup_remote_mac_tmp
     return 1
   fi
@@ -580,7 +578,7 @@ require_ready() {
     exit 1
   fi
 
-  if ! ssh "${ssh_opts[@]}" "$remote" "cmd.exe /c if not exist ${remote_dir} mkdir ${remote_dir}" >/dev/null 2>&1; then
+  if ! ssh "${ssh_opts[@]}" "$remote" "powershell.exe -NoProfile -NonInteractive -Command \"New-Item -ItemType Directory -Force -Path '${remote_dir}' | Out-Null\"" >/dev/null 2>&1; then
     log "passwordless SSH to ${remote} failed; run Setup Moonlight Clipboard SSH.app"
     exit 1
   fi
