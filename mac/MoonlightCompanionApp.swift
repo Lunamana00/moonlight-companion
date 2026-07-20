@@ -402,7 +402,15 @@ enum SettingsFile {
             applyQuietDefaultMigration(userValues: userValues, values: &values)
             applyWindowVisibilityMigration(userValues: userValues, values: &values)
         }
+        if let windowsSSH = values["WINDOWS_SSH"] {
+            values["WINDOWS_SSH"] = normalizedWindowsSSH(windowsSSH)
+        }
         return CompanionSettings(values: values)
+    }
+
+    private static func normalizedWindowsSSH(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "]moonlight-windows" ? "moonlight-windows" : trimmed
     }
 
     private static func applyQuietDefaultMigration(userValues: [String: String], values: inout [String: String]) {
