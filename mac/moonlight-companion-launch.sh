@@ -161,6 +161,7 @@ start_mac_clipboard_sync() {
     SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-}" \
     DISPLAY="${DISPLAY:-}" \
     WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
+    MOONLIGHT_SKIP_KEYBOARD_HELPER_START="yes" \
     "${script_dir}/start-moonlight-clipboard-sync.sh" >> "$log_path" 2>&1
 }
 

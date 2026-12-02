@@ -36,13 +36,15 @@ log_dir="${HOME}/Library/Logs"
 caps_tcp_local_port="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT:-${MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT:-47321}}"
 
 mkdir -p "$caps_app_macos" "${HOME}/Library/LaunchAgents" "$log_dir"
+helper_changed="no"
 if [[ ! -x "$caps_helper" || "$source_helper" -nt "$caps_helper" ]]; then
   command -v swiftc >/dev/null 2>&1 || { echo "swiftc is required to build the keyboard helper." >&2; exit 1; }
   swiftc "$source_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices
+  helper_changed="yes"
 fi
 chmod 700 "$caps_helper"
 
-cat > "${caps_app_contents}/Info.plist" <<EOF
+cat > "${caps_app_contents}/Info.plist.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -63,13 +65,19 @@ cat > "${caps_app_contents}/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-if command -v codesign >/dev/null 2>&1; then
+info_changed="no"
+if [[ ! -f "${caps_app_contents}/Info.plist" ]] || ! cmp -s "${caps_app_contents}/Info.plist.next" "${caps_app_contents}/Info.plist"; then
+  mv -f "${caps_app_contents}/Info.plist.next" "${caps_app_contents}/Info.plist"
+  info_changed="yes"
+else
+  rm -f "${caps_app_contents}/Info.plist.next"
+fi
+if [[ "$helper_changed" == "yes" || "$info_changed" == "yes" ]] && command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - --identifier "$label" \
     --requirements "=designated => identifier \"${label}\"" "$caps_app" >/dev/null 2>&1 || true
 fi
 
-if ! /usr/bin/nc -z -w 1 127.0.0.1 47322 >/dev/null 2>&1; then
-  cat > "$plist" <<EOF
+cat > "${plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -94,10 +102,27 @@ if ! /usr/bin/nc -z -w 1 127.0.0.1 47322 >/dev/null 2>&1; then
 </dict>
 </plist>
 EOF
-  launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$plist"
-  launchctl enable "gui/$(id -u)/${label}"
-  launchctl kickstart -k "gui/$(id -u)/${label}"
+
+launch_domain="gui/$(id -u)"
+agent_changed="no"
+if [[ ! -f "$plist" ]] || ! cmp -s "${plist}.next" "$plist"; then
+  agent_changed="yes"
+  mv -f "${plist}.next" "$plist"
+else
+  rm -f "${plist}.next"
+fi
+
+if launchctl print "${launch_domain}/${label}" >/dev/null 2>&1; then
+  if [[ "$agent_changed" == "yes" ]]; then
+    launchctl bootout "$launch_domain" "$plist" >/dev/null 2>&1 || true
+    launchctl bootstrap "$launch_domain" "$plist"
+    launchctl enable "${launch_domain}/${label}"
+  elif ! /usr/bin/nc -z -w 1 127.0.0.1 47322 >/dev/null 2>&1; then
+    launchctl kickstart "${launch_domain}/${label}"
+  fi
+else
+  launchctl bootstrap "$launch_domain" "$plist"
+  launchctl enable "${launch_domain}/${label}"
 fi
 
 for _ in {1..30}; do

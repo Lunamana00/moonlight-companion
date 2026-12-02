@@ -30,6 +30,7 @@ caps_plist="${HOME}/Library/LaunchAgents/${caps_label}.plist"
 caps_tunnel_plist="${HOME}/Library/LaunchAgents/${caps_tunnel_label}.plist"
 log_dir="${HOME}/Library/Logs"
 config="${MOONLIGHT_COMPANION_CONFIG:-${repo_dir}/config/moonlight-companion.conf}"
+launch_domain="gui/$(id -u)"
 
 if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
@@ -39,6 +40,36 @@ if [[ -f "$config" ]]; then
   # shellcheck source=/dev/null
   source "$config"
 fi
+
+install_launch_agent() {
+  local agent_label="$1"
+  local agent_plist="$2"
+  local changed="no"
+
+  if [[ ! -f "$agent_plist" ]] || ! cmp -s "${agent_plist}.next" "$agent_plist"; then
+    changed="yes"
+    mv -f "${agent_plist}.next" "$agent_plist"
+  else
+    rm -f "${agent_plist}.next"
+  fi
+
+  if launchctl print "${launch_domain}/${agent_label}" >/dev/null 2>&1; then
+    if [[ "$changed" == "yes" ]]; then
+      launchctl bootout "$launch_domain" "$agent_plist" >/dev/null 2>&1 || true
+      launchctl bootstrap "$launch_domain" "$agent_plist"
+      launchctl enable "${launch_domain}/${agent_label}"
+    fi
+    return 0
+  fi
+
+  launchctl bootstrap "$launch_domain" "$agent_plist"
+  launchctl enable "${launch_domain}/${agent_label}"
+}
+
+unload_launch_agent() {
+  local agent_plist="$2"
+  launchctl bootout "$launch_domain" "$agent_plist" >/dev/null 2>&1 || true
+}
 
 ssh_alias_exists() {
   [[ -f "${HOME}/.ssh/config" ]] && awk '
@@ -168,7 +199,7 @@ if [[ "$capslock_hangul" == "yes" || "$shortcut_remap" == "yes" ]]; then
   keyboard_helper_enabled="yes"
 fi
 
-if [[ "$keyboard_helper_enabled" == "yes" ]]; then
+if [[ "$keyboard_helper_enabled" == "yes" && "${MOONLIGHT_SKIP_KEYBOARD_HELPER_START:-no}" != "yes" ]]; then
   MOONLIGHT_COMPANION_CONFIG="$config" \
     MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN="${MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN:-yes}" \
     MOONLIGHT_CAPSLOCK_HANGUL="$capslock_hangul" \
@@ -183,16 +214,18 @@ if [[ "$keyboard_helper_enabled" == "yes" ]]; then
   fi
 
   mkdir -p "$caps_app_macos"
+  caps_helper_changed="no"
   if [[ ! -x "$caps_helper" || "$source_caps_helper" -nt "$caps_helper" ]]; then
     if ! command -v swiftc >/dev/null 2>&1; then
       echo "swiftc is required to build the macOS Caps Lock helper." >&2
       exit 1
     fi
     swiftc "$source_caps_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices
+    caps_helper_changed="yes"
   fi
   chmod 700 "$caps_helper"
 
-  cat > "${caps_app_contents}/Info.plist" <<EOF
+  cat > "${caps_app_contents}/Info.plist.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -223,8 +256,15 @@ if [[ "$keyboard_helper_enabled" == "yes" ]]; then
 </dict>
 </plist>
 EOF
+  caps_info_changed="no"
+  if [[ ! -f "${caps_app_contents}/Info.plist" ]] || ! cmp -s "${caps_app_contents}/Info.plist.next" "${caps_app_contents}/Info.plist"; then
+    mv -f "${caps_app_contents}/Info.plist.next" "${caps_app_contents}/Info.plist"
+    caps_info_changed="yes"
+  else
+    rm -f "${caps_app_contents}/Info.plist.next"
+  fi
 
-  if command -v codesign >/dev/null 2>&1; then
+  if [[ "$caps_helper_changed" == "yes" || "$caps_info_changed" == "yes" ]] && command -v codesign >/dev/null 2>&1; then
     # Keep the ad-hoc designated requirement stable across helper rebuilds so TCC
     # does not bind Accessibility permission to a stale cdhash after updates.
     codesign \
@@ -250,7 +290,7 @@ EOF
 fi
 
 if [[ "$clip_tcp_enabled" == "yes" ]]; then
-  cat > "$clip_tcp_plist" <<EOF
+  cat > "${clip_tcp_plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -292,12 +332,9 @@ if [[ "$clip_tcp_enabled" == "yes" ]]; then
 </plist>
 EOF
 
-  launchctl bootout "gui/$(id -u)" "$clip_tcp_plist" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$clip_tcp_plist"
-  launchctl enable "gui/$(id -u)/${clip_tcp_label}"
-  launchctl kickstart -k "gui/$(id -u)/${clip_tcp_label}"
+  install_launch_agent "$clip_tcp_label" "$clip_tcp_plist"
 
-  cat > "$clip_tunnel_plist" <<EOF
+  cat > "${clip_tunnel_plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -351,18 +388,15 @@ ${ssh_host_override_plist_args}
 </plist>
 EOF
 
-  launchctl bootout "gui/$(id -u)" "$clip_tunnel_plist" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$clip_tunnel_plist"
-  launchctl enable "gui/$(id -u)/${clip_tunnel_label}"
-  launchctl kickstart -k "gui/$(id -u)/${clip_tunnel_label}"
+  install_launch_agent "$clip_tunnel_label" "$clip_tunnel_plist"
 else
-  launchctl bootout "gui/$(id -u)" "$clip_tunnel_plist" >/dev/null 2>&1 || true
-  launchctl bootout "gui/$(id -u)" "$clip_tcp_plist" >/dev/null 2>&1 || true
+  unload_launch_agent "$clip_tunnel_label" "$clip_tunnel_plist"
+  unload_launch_agent "$clip_tcp_label" "$clip_tcp_plist"
   rm -f "$clip_tunnel_plist"
   rm -f "$clip_tcp_plist"
 fi
 
-cat > "$plist" <<EOF
+cat > "${plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -450,13 +484,10 @@ cat > "$plist" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
-launchctl bootstrap "gui/$(id -u)" "$plist"
-launchctl enable "gui/$(id -u)/${label}"
-launchctl kickstart -k "gui/$(id -u)/${label}"
+install_launch_agent "$label" "$plist"
 
 if [[ "$capslock_hangul" == "yes" ]]; then
-  cat > "$caps_tunnel_plist" <<EOF
+  cat > "${caps_tunnel_plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -508,17 +539,14 @@ ${ssh_host_override_plist_args}
 </plist>
 EOF
 
-  launchctl bootout "gui/$(id -u)" "$caps_tunnel_plist" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$(id -u)" "$caps_tunnel_plist"
-  launchctl enable "gui/$(id -u)/${caps_tunnel_label}"
-  launchctl kickstart -k "gui/$(id -u)/${caps_tunnel_label}"
+  install_launch_agent "$caps_tunnel_label" "$caps_tunnel_plist"
 else
-  launchctl bootout "gui/$(id -u)" "$caps_tunnel_plist" >/dev/null 2>&1 || true
+  unload_launch_agent "$caps_tunnel_label" "$caps_tunnel_plist"
   rm -f "$caps_tunnel_plist"
 fi
 
 if [[ "$keyboard_helper_enabled" == "yes" ]]; then
-  cat > "$caps_plist" <<EOF
+  cat > "${caps_plist}.next" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -561,14 +589,9 @@ if [[ "$keyboard_helper_enabled" == "yes" ]]; then
 </plist>
 EOF
 
-  if ! /usr/bin/nc -z -w 1 127.0.0.1 47322 >/dev/null 2>&1; then
-    launchctl bootout "gui/$(id -u)" "$caps_plist" >/dev/null 2>&1 || true
-    launchctl bootstrap "gui/$(id -u)" "$caps_plist"
-    launchctl enable "gui/$(id -u)/${caps_label}"
-    launchctl kickstart -k "gui/$(id -u)/${caps_label}"
-  fi
+  install_launch_agent "$caps_label" "$caps_plist"
 else
-  launchctl bootout "gui/$(id -u)" "$caps_plist" >/dev/null 2>&1 || true
+  unload_launch_agent "$caps_label" "$caps_plist"
   rm -f "$caps_plist"
 fi
 
