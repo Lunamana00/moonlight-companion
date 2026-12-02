@@ -1,20 +1,24 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 import Foundation
+import IOKit.hid
+import IOKit.hidsystem
 
 let capsLockKeyCode: Int64 = 57
+let remappedCapsLockKeyCode = Int64(kVK_F20)
 let moonlightBundleIdentifier = "com.moonlight-stream.Moonlight"
 let tcpHost = ProcessInfo.processInfo.environment["MOONLIGHT_CAPSLOCK_HANGUL_HOST"] ?? "127.0.0.1"
 let tcpPort = UInt16(ProcessInfo.processInfo.environment["MOONLIGHT_CAPSLOCK_HANGUL_PORT"] ?? "") ?? 47321
 let capsLockHangulEnabled = normalizeYesNo(ProcessInfo.processInfo.environment["MOONLIGHT_CAPSLOCK_HANGUL"] ?? "yes")
 let shortcutRemapEnabled = normalizeYesNo(ProcessInfo.processInfo.environment["MOONLIGHT_SHORTCUT_REMAP"] ?? "yes")
-let debounceSeconds = 0.25
 let senderQueue = DispatchQueue(label: "com.lunamana.moonlight-capslock-hangul.sender")
 let syntheticSource = CGEventSource(stateID: .hidSystemState)
 
-var lastCapsLockEvent = Date.distantPast
+var capsLockActive = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
 var suppressedShortcutKeyUps = Set<Int64>()
+var keyboardEventTap: CFMachPort?
 
 func log(_ message: String) {
     let formatter = DateFormatter()
@@ -37,6 +41,80 @@ func isMoonlightFrontmost() -> Bool {
     }
 
     return app.bundleIdentifier == moonlightBundleIdentifier || app.localizedName == "Moonlight"
+}
+
+func configureCapsLockMapping(enabled: Bool) {
+    let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    guard let services = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else {
+        log("failed to find keyboard services for Caps Lock mapping")
+        return
+    }
+
+    let sourceUsage: UInt64 = 0x700000039
+    let destinationUsage: UInt64 = 0x70000006F
+    let sourceKey = "HIDKeyboardModifierMappingSrc"
+    let destinationKey = "HIDKeyboardModifierMappingDst"
+
+    for service in services where IOHIDServiceClientConformsTo(service, 1, 6) != 0 {
+        var mappings = IOHIDServiceClientCopyProperty(service, "UserKeyMapping" as CFString) as? [[String: UInt64]] ?? []
+        let existing = mappings.first { $0[sourceKey] == sourceUsage }
+        if enabled, existing?[destinationKey] == destinationUsage {
+            continue
+        }
+        if !enabled, existing?[destinationKey] != destinationUsage {
+            continue
+        }
+
+        mappings.removeAll { $0[sourceKey] == sourceUsage }
+        if enabled {
+            // Use an ordinary key so holding Caps Lock cannot invoke macOS Caps Lock.
+            mappings.append([sourceKey: sourceUsage, destinationKey: destinationUsage])
+        }
+        if !IOHIDServiceClientSetProperty(service, "UserKeyMapping" as CFString, mappings as CFArray) {
+            log("failed to update Caps Lock keyboard mapping")
+        }
+    }
+}
+
+func refreshCapsLockMapping() {
+    capsLockActive = CGEventSource.flagsState(.hidSystemState).contains(.maskAlphaShift)
+    configureCapsLockMapping(enabled: capsLockHangulEnabled && isMoonlightFrontmost())
+}
+
+@discardableResult
+func selectInputSource(_ identifier: String) -> Bool {
+    let filter = [kTISPropertyInputSourceID as String: identifier] as CFDictionary
+    let sources = TISCreateInputSourceList(filter, false).takeRetainedValue() as! [TISInputSource]
+    guard let source = sources.first, TISSelectInputSource(source) == noErr else {
+        log("failed to select input source: \(identifier)")
+        return false
+    }
+    return true
+}
+
+func setCapsLockState(_ enabled: Bool) -> Bool {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+    guard service != 0 else {
+        log("failed to find keyboard system for Shift+Caps Lock")
+        return false
+    }
+    defer { IOObjectRelease(service) }
+
+    var connection: io_connect_t = 0
+    guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS else {
+        log("failed to open keyboard system for Shift+Caps Lock")
+        return false
+    }
+    defer { IOServiceClose(connection) }
+
+    guard IOHIDSetModifierLockState(connection, Int32(kIOHIDCapsLockState), enabled) == KERN_SUCCESS else {
+        log("failed to change Caps Lock state")
+        return false
+    }
+
+    capsLockActive = enabled
+    log("Caps Lock uppercase=\(enabled)")
+    return true
 }
 
 let commandToControlKeyNames: [Int64: String] = [
@@ -189,6 +267,13 @@ if CommandLine.arguments.contains("--send-once") {
 }
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let tap = keyboardEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
     if type == .keyUp, suppressedShortcutKeyUps.remove(keyCode) != nil {
@@ -199,17 +284,26 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         return Unmanaged.passUnretained(event)
     }
 
-    if type == .flagsChanged, capsLockHangulEnabled, keyCode == capsLockKeyCode {
-        let now = Date()
-        if now.timeIntervalSince(lastCapsLockEvent) < debounceSeconds {
-            return nil
+    if capsLockHangulEnabled, keyCode == remappedCapsLockKeyCode, type == .keyDown || type == .keyUp {
+        if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            if event.flags.contains(.maskShift) {
+                let enabled = !capsLockActive
+                if !enabled || selectInputSource("com.apple.keylayout.ABC") {
+                    _ = setCapsLockState(enabled)
+                }
+            } else {
+                senderQueue.async {
+                    toggleSender.sendToggle()
+                }
+            }
         }
-        lastCapsLockEvent = now
+        return nil
+    }
 
-        senderQueue.async {
-            toggleSender.sendToggle()
+    if capsLockHangulEnabled, type == .flagsChanged, keyCode == capsLockKeyCode {
+        if event.flags.contains(.maskAlphaShift) != capsLockActive {
+            _ = setCapsLockState(capsLockActive)
         }
-
         return nil
     }
 
@@ -266,9 +360,31 @@ guard let eventTap = CGEvent.tapCreate(
     exit(1)
 }
 
+keyboardEventTap = eventTap
 let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
 CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
 CGEvent.tapEnable(tap: eventTap, enable: true)
+
+let applicationObservers = [
+    NSWorkspace.didActivateApplicationNotification,
+    NSWorkspace.didDeactivateApplicationNotification
+].map { name in
+    NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { _ in
+        refreshCapsLockMapping()
+    }
+}
+refreshCapsLockMapping()
+_ = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+    refreshCapsLockMapping()
+}
+
+signal(SIGTERM, SIG_IGN)
+let terminationSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+terminationSource.setEventHandler {
+    configureCapsLockMapping(enabled: false)
+    exit(0)
+}
+terminationSource.resume()
 
 log("Moonlight keyboard sync started; capsLockHangul=\(capsLockHangulEnabled), shortcutRemap=\(shortcutRemapEnabled)")
 if capsLockHangulEnabled {

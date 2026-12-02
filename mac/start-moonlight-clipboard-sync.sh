@@ -128,7 +128,7 @@ if [[ "$keyboard_helper_enabled" == "yes" ]]; then
       echo "swiftc is required to build the macOS Caps Lock helper." >&2
       exit 1
     fi
-    swiftc "$source_caps_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices
+    swiftc "$source_caps_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices -framework Carbon -framework IOKit
   fi
   chmod 700 "$caps_helper"
 
@@ -433,6 +433,8 @@ if [[ "$keyboard_helper_enabled" == "yes" ]]; then
     <string>${caps_helper}</string>
   </array>
   <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
   <string>${log_dir}/moonlight-capslock-hangul.out.log</string>

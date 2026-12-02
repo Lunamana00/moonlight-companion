@@ -70,6 +70,45 @@ ssh_opts=(
   -o StrictHostKeyChecking=accept-new
 )
 
+ssh_ready() {
+  ssh "${ssh_opts[@]}" "$1" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null
+}
+
+select_windows_ssh() {
+  local configured="$WINDOWS_SSH"
+  if [[ "$configured" == "moonlight-windows" && "$MOONLIGHT_HOST" != "$configured" ]] && ssh_ready "$MOONLIGHT_HOST"; then
+    WINDOWS_SSH="$MOONLIGHT_HOST"
+  elif ssh_ready "$configured"; then
+    WINDOWS_SSH="$configured"
+  elif [[ "$MOONLIGHT_HOST" != "$configured" ]] && ssh_ready "$MOONLIGHT_HOST"; then
+    WINDOWS_SSH="$MOONLIGHT_HOST"
+  else
+    return 1
+  fi
+}
+
+run_ssh_target_selection_self_test() {
+  ssh_ready() { [[ "$1" == "ITEMHW" ]]; }
+  WINDOWS_SSH="moonlight-windows"
+  MOONLIGHT_HOST="ITEMHW"
+  select_windows_ssh
+  [[ "$WINDOWS_SSH" == "ITEMHW" ]] || return 1
+
+  ssh_ready() { [[ "$1" == "5070lab" ]]; }
+  WINDOWS_SSH="5070lab"
+  MOONLIGHT_HOST="LAB5070"
+  select_windows_ssh
+  [[ "$WINDOWS_SSH" == "5070lab" ]] || return 1
+
+  ssh_ready() { return 1; }
+  WINDOWS_SSH="stale"
+  MOONLIGHT_HOST="offline"
+  if select_windows_ssh; then
+    return 1
+  fi
+  echo "ssh target selection self-test ok"
+}
+
 start_mac_clipboard_sync() {
   log "starting Mac clipboard sync"
   MOONLIGHT_CLIPBOARD_MAX_BYTES="$MOONLIGHT_CLIPBOARD_MAX_BYTES" \
@@ -317,15 +356,23 @@ main() {
       stop_moonlight
       exit 0
       ;;
+    self-test-ssh-target-selection)
+      run_ssh_target_selection_self_test
+      exit
+      ;;
     *)
-      echo "usage: $0 [start|stop-moonlight]" >&2
+      echo "usage: $0 [start|stop-moonlight|self-test-ssh-target-selection]" >&2
       exit 2
       ;;
   esac
 
-  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null; then
-    echo "Passwordless SSH to ${WINDOWS_SSH} failed. Run Setup Moonlight Clipboard SSH first." >&2
+  configured_windows_ssh="$WINDOWS_SSH"
+  if ! select_windows_ssh; then
+    echo "SSH to ${configured_windows_ssh} failed, and Moonlight Host ${MOONLIGHT_HOST} was not reachable over SSH. Check the host, Tailscale, OpenSSH, and SSH key." >&2
     exit 1
+  fi
+  if [[ "$WINDOWS_SSH" != "$configured_windows_ssh" ]]; then
+    log "using Moonlight host ${MOONLIGHT_HOST} as Windows SSH target instead of ${configured_windows_ssh}"
   fi
 
   log "deploying Windows clipboard agent to ${WINDOWS_SSH}"

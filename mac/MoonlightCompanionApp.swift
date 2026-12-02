@@ -311,6 +311,29 @@ private func moonlightMacReceiveSummaryNames(_ summary: String, count: Int) -> S
     return String(summary.dropFirst(prefix.count))
 }
 
+private func moonlightWindowsSSH(previousHost: String, previousSSH: String, host: String, ssh: String) -> String {
+    !host.isEmpty && host != previousHost && ssh == previousSSH ? host : ssh
+}
+
+private func moonlightPairedHosts(domain: [String: Any]) -> [String] {
+    guard let count = domain["hosts.size"] as? Int, count > 0 else { return [] }
+    var seen = Set<String>()
+    return (1...count).compactMap { index in
+        let name = (domain["hosts.\(index).hostname"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !name.isEmpty,
+              (domain["hosts.\(index).srvcert"] as? Data)?.isEmpty == false,
+              seen.insert(name).inserted else { return nil }
+        return name
+    }
+}
+
+private func moonlightPairedHosts() -> [String] {
+    moonlightPairedHosts(
+        domain: UserDefaults.standard.persistentDomain(forName: "com.moonlight-stream.Moonlight") ?? [:]
+    )
+}
+
 struct CompanionSettings {
     static let orderedKeys = [
         "WINDOWS_SSH",
@@ -681,7 +704,7 @@ exit "${status}"
 
         form.addArrangedSubview(sectionTitle("Connection"))
         form.addArrangedSubview(row("Windows SSH", text("WINDOWS_SSH")))
-        form.addArrangedSubview(row("Moonlight Host", text("MOONLIGHT_HOST")))
+        form.addArrangedSubview(row("Moonlight Host", combo("MOONLIGHT_HOST", items: moonlightPairedHosts())))
         form.addArrangedSubview(row("Stream App", text("MOONLIGHT_STREAM_APP")))
         form.addArrangedSubview(row("Moonlight App", text("MOONLIGHT_APP")))
 
@@ -924,6 +947,16 @@ exit "${status}"
         return field
     }
 
+    private func combo(_ key: String, items: [String], width: CGFloat = 360) -> NSComboBox {
+        let field = NSComboBox()
+        field.addItems(withObjectValues: items)
+        field.stringValue = settings[key]
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        textFields[key] = field
+        return field
+    }
+
     private func popup(_ key: String, items: [String]) -> NSPopUpButton {
         popup(key, options: items.map { ($0, $0) })
     }
@@ -979,6 +1012,13 @@ exit "${status}"
         for (key, button) in checks {
             next.setBool(key, button.state == .on)
         }
+        next["WINDOWS_SSH"] = moonlightWindowsSSH(
+            previousHost: settings["MOONLIGHT_HOST"],
+            previousSSH: settings["WINDOWS_SSH"],
+            host: next["MOONLIGHT_HOST"],
+            ssh: next["WINDOWS_SSH"]
+        )
+        textFields["WINDOWS_SSH"]?.stringValue = next["WINDOWS_SSH"]
         return next
     }
 
@@ -4002,6 +4042,36 @@ final class FileDropView: NSView {
     private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
         FileDropReader.fileURLs(from: sender)
     }
+}
+
+private func runSettingsTargetSyncSelfTest() -> Int32 {
+    let pairedHosts = moonlightPairedHosts(domain: [
+        "hosts.size": 4,
+        "hosts.1.hostname": "LAB5070",
+        "hosts.1.srvcert": Data([1]),
+        "hosts.2.hostname": "LAB3070",
+        "hosts.2.srvcert": Data(),
+        "hosts.3.hostname": "ITEMHW",
+        "hosts.3.srvcert": Data([2]),
+        "hosts.4.hostname": "ITEMHW",
+        "hosts.4.srvcert": Data([3])
+    ])
+    guard
+        pairedHosts == ["LAB5070", "ITEMHW"],
+        moonlightWindowsSSH(previousHost: "LAB5070", previousSSH: "5070lab", host: "ITEMHW", ssh: "5070lab") == "ITEMHW",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "LAB5070", ssh: "5070lab") == "5070lab",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "ITEMHW", ssh: "5070lab") == "5070lab",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "", ssh: "ITEMHW") == "ITEMHW"
+    else {
+        fputs("settings target sync self-test failed\n", stderr)
+        return 1
+    }
+    print("settings target sync self-test ok")
+    return 0
+}
+
+if CommandLine.arguments.contains("--self-test-settings-target-sync") {
+    exit(runSettingsTargetSyncSelfTest())
 }
 
 private func runFileDropReaderSelfTest() -> Int32 {
