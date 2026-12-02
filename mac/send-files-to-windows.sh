@@ -8,10 +8,8 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-if [[ -f "$config" ]]; then
-  # shellcheck source=/dev/null
-  source "$config"
-fi
+source "${script_dir}/host-config.sh"
+load_companion_config "$config"
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
@@ -474,9 +472,14 @@ ensure_helpers() {
 send_zip() {
   local zip_path="$1"
   if [[ "$(normalize_yes_no "$MOONLIGHT_CLIPBOARD_TCP")" == "yes" && -x "$tcp_helper" ]]; then
-    local output
+    local output socket_path
+    local tcp_destination=(send 127.0.0.1 "$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT")
+    if [[ -n "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
+      socket_path="$(companion_transfer_socket "$MOONLIGHT_COMPANION_TARGET_HOST")" || socket_path=""
+      tcp_destination=(send-socket "$socket_path")
+    fi
     progress "Sending payload over the live TCP clipboard channel."
-    if output="$("$tcp_helper" send 127.0.0.1 "$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT" "$zip_path" 2>/dev/null)"; then
+    if output="$("$tcp_helper" "${tcp_destination[@]}" "$zip_path" 2>/dev/null)"; then
       tcp_ack_state="$output"
       transport="tcp"
       return 0

@@ -26,6 +26,7 @@ swiftc \
 
 cp \
   "${repo_dir}/mac/moonlight-companion-launch.sh" \
+  "${repo_dir}/mac/host-config.sh" \
   "${repo_dir}/mac/deploy-windows-agent.sh" \
   "${repo_dir}/mac/start-moonlight-clipboard-sync.sh" \
   "${repo_dir}/mac/start-moonlight-keyboard-helper.sh" \

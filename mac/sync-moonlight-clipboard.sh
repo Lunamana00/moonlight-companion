@@ -49,6 +49,10 @@ tcp_enabled="${MOONLIGHT_CLIPBOARD_TCP_ENABLED:-${MOONLIGHT_CLIPBOARD_TCP:-yes}}
 tcp_helper="${MOONLIGHT_CLIPBOARD_TCP_HELPER:-${runtime_dir}/mooncliptcp}"
 tcp_send_host="${MOONLIGHT_CLIPBOARD_TCP_SEND_HOST:-127.0.0.1}"
 tcp_send_port="${MOONLIGHT_CLIPBOARD_TCP_SEND_PORT:-47331}"
+tcp_destination=(send "$tcp_send_host" "$tcp_send_port")
+if [[ -n "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
+  tcp_destination=(send-socket "${MOONLIGHT_CLIPBOARD_TCP_SOCKET:-}")
+fi
 tcp_state="${MOONLIGHT_CLIPBOARD_TCP_STATE:-${runtime_dir}/clipboard-tcp-windows-state.txt}"
 mac_ignore_state="${MOONLIGHT_CLIPBOARD_MAC_IGNORE_STATE:-${runtime_dir}/clipboard-mac-ignore-state.txt}"
 mac_suspend_state="${MOONLIGHT_CLIPBOARD_MAC_SUSPEND_STATE:-${runtime_dir}/clipboard-mac-suspend-state.txt}"
@@ -558,7 +562,7 @@ upload_to_windows() {
   tcp_ack_state=""
   if [[ "$tcp_enabled" == "yes" && -x "$tcp_helper" ]]; then
     local output
-    if output="$("$tcp_helper" send "$tcp_send_host" "$tcp_send_port" "$zip_path" 2>/dev/null)"; then
+    if output="$("$tcp_helper" "${tcp_destination[@]}" "$zip_path" 2>/dev/null)"; then
       tcp_ack_state="$output"
       upload_transport="tcp"
       return 0

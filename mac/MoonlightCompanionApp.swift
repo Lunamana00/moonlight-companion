@@ -1180,11 +1180,18 @@ private func companionHostEnvironment(
     host: CompanionHostRecord,
     settings: CompanionSettings
 ) -> [String: String] {
-    var environment: [String: String] = ["WINDOWS_SSH": settings["WINDOWS_SSH"]]
     let sshAddress = host.sshAddress.trimmingCharacters(in: .whitespacesAndNewlines)
     let sshUser = host.sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
     let sshHost = sshAddress.isEmpty ? host.address : sshAddress
-    environment["WINDOWS_SSH_HOST_OVERRIDE"] = sshHost
+    let configuredSSH = settings["WINDOWS_SSH"]
+    let useConfiguredAlias = sshAddress.isEmpty && !configuredSSH.isEmpty
+    let destination = useConfiguredAlias ? configuredSSH : host.sshTarget
+    let aliasHost = destination.split(separator: "@").last.map(String.init) ?? destination
+    let aliasMatchesHost = [host.address, host.name].contains {
+        CompanionHostRecord.normalizedAddress($0) == CompanionHostRecord.normalizedAddress(aliasHost)
+    }
+    var environment = ["WINDOWS_SSH": destination]
+    environment["WINDOWS_SSH_HOST_OVERRIDE"] = useConfiguredAlias && !aliasMatchesHost ? sshHost : ""
     environment["WINDOWS_SSH_FALLBACK_TARGET"] = sshUser.isEmpty ? sshHost : "\(sshUser)@\(sshHost)"
     environment["WINDOWS_SSH_USER"] = sshUser
     environment["WINDOWS_SSH_AUTH_METHOD"] = host.sshAuthMethod.isEmpty ? "config" : host.sshAuthMethod
@@ -1571,7 +1578,6 @@ exit "${status}"
     private var hiddenCursorDisplays: [CGDirectDisplayID] = []
     private var lastMouseModeLogMessage: String?
     private var lastMouseModeLogAt = Date.distantPast
-    private var automaticServiceCheckProcess: Process?
     private var automaticServiceProcess: Process?
     private var dropOverlayTimer: Timer?
     private var latestMacReceiveTimer: Timer?
@@ -1609,6 +1615,7 @@ exit "${status}"
     private struct QueuedFileDrop {
         let urls: [URL]
         let source: FileDropSource
+        let targetHost: String
         let cleanupURLs: [URL]
     }
 
@@ -1682,6 +1689,7 @@ exit "${status}"
             }
             return [state, "selected-host: \(settings["MOONLIGHT_HOST"])"].joined(separator: "\n")
         case "start", "start-moonlight":
+            guard !isBusy, process == nil else { return "error: Companion is busy" }
             if let address = arguments.dropFirst().first, !selectHost(address: address) {
                 return "error: host not found: \(address)"
             }
@@ -1691,8 +1699,9 @@ exit "${status}"
             stopMoonlight()
             return "stopping moonlight"
         case "start-services", "services-start":
-            let target = selectedHostAddress() ?? settings["MOONLIGHT_HOST"]
-            startAutomaticServicesIfNeeded(targetHost: target)
+            let target = transferHostAddress()
+            guard !target.isEmpty else { return "error: select a host first" }
+            startServices(for: target)
             return "starting services"
         case "stop-services", "services-stop":
             stopServices()
@@ -1731,7 +1740,10 @@ exit "${status}"
         case "send-file", "send-files":
             let paths = arguments.dropFirst().map { URL(fileURLWithPath: expandedUserPath($0)) }
             guard !paths.isEmpty else { return "error: missing file path" }
-            sendFilesToWindows(paths, source: .companion)
+            let target = transferHostAddress()
+            guard !target.isEmpty else { return "error: select a host first" }
+            if queueFileDropIfBusy(paths, source: .companion, targetHost: target) { return "queued \(paths.count) file(s)" }
+            sendFilesToWindows(paths, source: .companion, targetHost: target)
             return "sending \(paths.count) file(s)"
         case "cancel-transfer":
             cancelTransferOperation()
@@ -2126,48 +2138,19 @@ exit "${status}"
         let current = currentMoonlightConnection()
         refreshMoonlightFullscreenMouseMode()
         updateMoonlightActionButtons(current)
-        if case .streamingHost(let connectedHost) = current {
-            if CompanionHostRecord.normalizedAddress(settings["MOONLIGHT_LAST_HOST"]) != CompanionHostRecord.normalizedAddress(connectedHost) {
-                settings["MOONLIGHT_LAST_HOST"] = connectedHost
-                try? SettingsFile.save(settings)
-                rebuildStatusMenu()
-            }
-        }
-        guard let previous = moonlightConnection else {
-            moonlightConnection = current
-            rebuildStatusMenu()
-            updateMoonlightStatusDisplay(current, initial: initial)
-            if case .streamingHost(let host) = current {
-                refreshMoonlightHosts(showStatus: false)
-                startAutomaticServicesIfNeeded(targetHost: host)
-            }
-            return
-        }
-
-        guard previous != current else { return }
+        guard moonlightConnection != current else { return }
         moonlightConnection = current
-        rebuildStatusMenu()
-        updateMoonlightStatusDisplay(current, initial: false)
 
-        switch current {
-        case .streamingHost(let currentHost):
+        if case .streamingHost(let host) = current {
+            if normalizedHost(settings["MOONLIGHT_LAST_HOST"]) != normalizedHost(host) {
+                settings["MOONLIGHT_LAST_HOST"] = host
+                try? SettingsFile.save(settings)
+            }
             refreshMoonlightHosts(showStatus: false)
-            if case .streamingHost(let previousHost) = previous,
-               normalizedHost(previousHost) == normalizedHost(currentHost) {
-                return
-            }
-            cancelAutomaticServiceCheck()
-            if streamingHost(from: previous) != nil {
-                stopAutomaticServices()
-            } else {
-                startAutomaticServicesIfNeeded(targetHost: currentHost)
-            }
-        case .stopped, .unknownHost:
-            cancelAutomaticServiceCheck()
-            if streamingHost(from: previous) != nil {
-                stopAutomaticServices()
-            }
+            startServices(for: host)
         }
+        rebuildStatusMenu()
+        updateMoonlightStatusDisplay(current, initial: initial)
     }
 
     private func updateMoonlightStatusDisplay(_ connection: MoonlightConnection, initial: Bool) {
@@ -2213,121 +2196,36 @@ exit "${status}"
         }
     }
 
-    private func startAutomaticServicesIfNeeded(targetHost: String) {
-        guard process == nil,
-              automaticServiceCheckProcess == nil,
-              automaticServiceProcess == nil else { return }
-        guard case .streamingHost(let currentHost) = currentMoonlightConnection(),
-              normalizedHost(currentHost) == normalizedHost(targetHost) else { return }
-
-        let launcherURL = resourceURL.appendingPathComponent("mac/moonlight-companion-launch.sh")
-        runAutomaticServiceCheck(launcherURL: launcherURL, targetHost: targetHost)
+    private func cancelServiceStartup() {
+        guard let task = automaticServiceProcess else { return }
+        automaticServiceProcess = nil
+        if task.isRunning {
+            task.terminate()
+            task.waitUntilExit()
+        }
     }
 
-    private func cancelAutomaticServiceCheck() {
-        guard let task = automaticServiceCheckProcess else { return }
-        task.terminate()
-        automaticServiceCheckProcess = nil
-    }
-
-    private func runAutomaticServiceCheck(launcherURL: URL, targetHost: String) {
+    private func startServices(for address: String) {
+        cancelServiceStartup()
+        let launcher = resourceURL.appendingPathComponent("mac/moonlight-companion-launch.sh")
         let task = Process()
         let pipe = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [launcherURL.path, "check-services"]
+        configureCancellableTask(task, scriptURL: launcher, arguments: ["start-services"])
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
         var environment = ProcessInfo.processInfo.environment
         environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
-        environment["MOONLIGHT_COMPANION_TARGET_HOST"] = targetHost
-        if let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(targetHost) }) {
-            applyHostEnvironment(host, to: &environment)
-        } else {
-            environment["WINDOWS_SSH_HOST_OVERRIDE"] = targetHost
-        }
+        applyHostEnvironment(for: address, to: &environment)
         task.environment = environment
-        task.terminationHandler = { [weak self] task in
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        task.terminationHandler = { [weak self] finished in
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async {
-                guard let self else { return }
-                guard self.automaticServiceCheckProcess === task else { return }
-                self.automaticServiceCheckProcess = nil
-                guard task.terminationStatus == 0,
-                      case .streamingHost(let currentHost) = self.currentMoonlightConnection(),
-                      self.normalizedHost(currentHost) == self.normalizedHost(targetHost) else {
-                    if !output.isEmpty && !self.isBusy {
-                        self.detailLabel.stringValue = uiText(output)
-                    }
-                    return
-                }
-                self.startAutomaticServices(targetHost: targetHost)
-            }
-        }
-        do {
-            try task.run()
-            automaticServiceCheckProcess = task
-        } catch {
-            automaticServiceCheckProcess = nil
-            if !isBusy {
-                detailLabel.stringValue = uiText("Could not start automatic services: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func startAutomaticServices(targetHost: String) {
-        let launcherURL = resourceURL.appendingPathComponent("mac/moonlight-companion-launch.sh")
-        runAutomaticServiceCommand(
-            arguments: [launcherURL.path, "start-services"],
-            startsServices: true,
-            targetHost: targetHost
-        )
-    }
-
-    private func stopAutomaticServices() {
-        guard automaticServiceProcess == nil else { return }
-        let stopURL = resourceURL.appendingPathComponent("mac/stop-moonlight-clipboard-sync.sh")
-        runAutomaticServiceCommand(arguments: [stopURL.path], startsServices: false, targetHost: nil)
-    }
-
-    private func runAutomaticServiceCommand(arguments: [String], startsServices: Bool, targetHost: String?) {
-        guard automaticServiceProcess == nil else { return }
-        let task = Process()
-        let pipe = Pipe()
-        task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = arguments
-        task.currentDirectoryURL = resourceURL
-        task.standardOutput = pipe
-        task.standardError = pipe
-        var environment = ProcessInfo.processInfo.environment
-        environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
-        if let targetHost {
-            environment["MOONLIGHT_COMPANION_TARGET_HOST"] = targetHost
-            if let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(targetHost) }) {
-                applyHostEnvironment(host, to: &environment)
-            } else {
-                environment["WINDOWS_SSH_HOST_OVERRIDE"] = targetHost
-            }
-        }
-        task.environment = environment
-        task.terminationHandler = { [weak self] task in
-            _ = pipe.fileHandleForReading.readDataToEndOfFile()
-            DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.automaticServiceProcess === finished else { return }
                 self.automaticServiceProcess = nil
-                if startsServices {
-                    switch self.currentMoonlightConnection() {
-                    case .stopped, .unknownHost:
-                        self.stopAutomaticServices()
-                    case .streamingHost(let currentHost):
-                        if let targetHost,
-                           self.normalizedHost(currentHost) != self.normalizedHost(targetHost) {
-                            self.stopAutomaticServices()
-                        }
-                    }
-                } else if case .streamingHost(let currentHost) = self.currentMoonlightConnection() {
-                    self.startAutomaticServicesIfNeeded(targetHost: currentHost)
+                if finished.terminationStatus != 0 && !self.isBusy {
+                    self.detailLabel.stringValue = uiText(output.isEmpty ? "Could not start automatic services: \(address)" : output)
                 }
             }
         }
@@ -2335,14 +2233,13 @@ exit "${status}"
             try task.run()
             automaticServiceProcess = task
         } catch {
-            automaticServiceProcess = nil
-            if !startsServices {
-                detailLabel.stringValue = uiText("Could not stop automatic services: \(error.localizedDescription)")
-            }
+            detailLabel.stringValue = uiText("Could not start automatic services: \(error.localizedDescription)")
         }
     }
 
-    private func applyHostEnvironment(_ host: CompanionHostRecord, to environment: inout [String: String]) {
+    private func applyHostEnvironment(for address: String, to environment: inout [String: String]) {
+        let host = knownHost(address) ?? CompanionHostRecord(name: "", uuid: "", address: address)
+        environment["MOONLIGHT_COMPANION_TARGET_HOST"] = host.address
         for (key, value) in companionHostEnvironment(host: host, settings: settings) {
             environment[key] = value
         }
@@ -2353,10 +2250,16 @@ exit "${status}"
         }
     }
 
+    private func transferHostAddress() -> String {
+        let address = streamingHost(from: currentMoonlightConnection()) ?? selectedHostAddress() ?? settings["MOONLIGHT_HOST"]
+        return knownHost(address)?.address ?? address
+    }
+
     private func applySelectedHostEnvironment(to environment: inout [String: String]) {
-        guard let address = selectedHostAddress(),
-              let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(address) }) else { return }
-        applyHostEnvironment(host, to: &environment)
+        let address = transferHostAddress()
+        if !address.isEmpty {
+            applyHostEnvironment(for: address, to: &environment)
+        }
     }
 
     private func buildWindow() {
@@ -2863,6 +2766,7 @@ exit "${status}"
     }
 
     @objc private func startMoonlightFromStatusItem(_ sender: NSMenuItem) {
+        guard !isBusy, process == nil else { return }
         guard let address = sender.representedObject as? String else { return }
         guard selectHost(address: address) else {
             showFailure("Host not found: \(address)")
@@ -3144,8 +3048,15 @@ exit "${status}"
     }
 
     private func selectHost(address: String) -> Bool {
-        guard let popup = hostPopup, let host = knownHost(address) else { return false }
-        popup.stringValue = host.address
+        let key = normalizedHost(address)
+        guard let popup = hostPopup, !key.isEmpty else { return false }
+        if let host = knownHost(address) {
+            popup.stringValue = host.address
+        } else {
+            let saved = settings["MOONLIGHT_HOST"]
+            guard key == normalizedHost(saved), key != "100.x.y.z" else { return false }
+            popup.stringValue = saved
+        }
         hostSelectionChanged()
         return true
     }
@@ -3662,6 +3573,7 @@ exit "${status}"
             settings["MOONLIGHT_LAST_HOST"] = address
         }
         guard saveSettings() else { return }
+        cancelServiceStartup()
         runLauncher()
     }
 
@@ -3678,21 +3590,14 @@ exit "${status}"
         let task = Process()
         let pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [launcherURL.path]
+        task.arguments = [launcherURL.path, "start-stream"]
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
         var environment = ProcessInfo.processInfo.environment
         environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
-        environment["MOONLIGHT_COMPANION_TARGET_HOST"] = settings["MOONLIGHT_HOST"]
         environment["MOONLIGHT_COMPANION_STREAM_HOST"] = settings["MOONLIGHT_HOST"]
-        if let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(settings["MOONLIGHT_HOST"]) }) {
-            applyHostEnvironment(host, to: &environment)
-            try? MoonlightHostDiscovery.saveHosts(hosts)
-            rebuildStatusMenu()
-        } else {
-            environment["WINDOWS_SSH_HOST_OVERRIDE"] = settings["MOONLIGHT_HOST"]
-        }
+        applyHostEnvironment(for: settings["MOONLIGHT_HOST"], to: &environment)
         task.environment = environment
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -3820,12 +3725,12 @@ exit "${status}"
         return sessions.count
     }
 
-    private func queueFileDropIfBusy(_ urls: [URL], source: FileDropSource, cleanupURLs: [URL] = []) -> Bool {
+    private func queueFileDropIfBusy(_ urls: [URL], source: FileDropSource, targetHost: String, cleanupURLs: [URL] = []) -> Bool {
         guard isBusy || transferProcess != nil else {
             return false
         }
 
-        queuedFileDrops.append(QueuedFileDrop(urls: urls, source: source, cleanupURLs: cleanupURLs))
+        queuedFileDrops.append(QueuedFileDrop(urls: urls, source: source, targetHost: targetHost, cleanupURLs: cleanupURLs))
         let summary = fileTransferSummary(for: urls)
         let queueText = queuedFileDrops.count == 1
             ? "1 drop queued"
@@ -3861,7 +3766,7 @@ exit "${status}"
         }
 
         let nextDrop = queuedFileDrops.removeFirst()
-        sendFilesToWindows(nextDrop.urls, source: nextDrop.source, cleanupURLs: nextDrop.cleanupURLs)
+        sendFilesToWindows(nextDrop.urls, source: nextDrop.source, targetHost: nextDrop.targetHost, cleanupURLs: nextDrop.cleanupURLs)
         return true
     }
 
@@ -4415,7 +4320,7 @@ exit "${status}"
         return true
     }
 
-    private func configureCancellableTransferTask(_ task: Process, scriptURL: URL, arguments: [String] = []) {
+    private func configureCancellableTask(_ task: Process, scriptURL: URL, arguments: [String] = []) {
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
         task.arguments = ["-c", Self.cancellableShellWrapper, "moonlight-companion-transfer", scriptURL.path] + arguments
     }
@@ -4524,6 +4429,8 @@ exit "${status}"
     }
 
     @objc private func stopServices() {
+        cancelServiceStartup()
+        moonlightConnection = currentMoonlightConnection()
         let stopURL = resourceURL.appendingPathComponent("mac/stop-moonlight-clipboard-sync.sh")
         guard FileManager.default.isExecutableFile(atPath: stopURL.path) else {
             fail("Stop script is missing or not executable: \(stopURL.path)")
@@ -5345,7 +5252,7 @@ exit "${status}"
         for path in selectPaths where !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             arguments.append(contentsOf: ["--select-path", path])
         }
-        configureCancellableTransferTask(task, scriptURL: copierURL, arguments: Array(arguments.dropFirst()))
+        configureCancellableTask(task, scriptURL: copierURL, arguments: Array(arguments.dropFirst()))
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
@@ -5409,7 +5316,7 @@ exit "${status}"
         for path in selectPaths where !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             arguments.append(contentsOf: ["--select-path", path])
         }
-        configureCancellableTransferTask(task, scriptURL: openerURL, arguments: Array(arguments.dropFirst()))
+        configureCancellableTask(task, scriptURL: openerURL, arguments: Array(arguments.dropFirst()))
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
@@ -5463,7 +5370,7 @@ exit "${status}"
 
         let task = Process()
         let pipe = Pipe()
-        configureCancellableTransferTask(task, scriptURL: testURL)
+        configureCancellableTask(task, scriptURL: testURL)
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
@@ -5975,8 +5882,13 @@ exit "${status}"
         return NSRect(x: x, y: y, width: frame.width, height: frame.height)
     }
 
-    private func sendFilesToWindows(_ urls: [URL], source: FileDropSource, cleanupURLs: [URL] = []) {
+    private func sendFilesToWindows(_ urls: [URL], source: FileDropSource, targetHost: String, cleanupURLs: [URL] = []) {
         guard !urls.isEmpty else { return }
+        guard !targetHost.isEmpty else {
+            cleanupTemporaryDropURLs(cleanupURLs)
+            fail("Select a host first.")
+            return
+        }
         guard saveSettings() else {
             cleanupTemporaryDropURLs(cleanupURLs)
             return
@@ -5999,7 +5911,7 @@ exit "${status}"
 
         let task = Process()
         let pipe = Pipe()
-        configureCancellableTransferTask(task, scriptURL: senderURL, arguments: urls.map(\.path))
+        configureCancellableTask(task, scriptURL: senderURL, arguments: urls.map(\.path))
         task.currentDirectoryURL = resourceURL
         task.standardOutput = pipe
         task.standardError = pipe
@@ -6007,7 +5919,7 @@ exit "${status}"
         environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
         environment["MOONLIGHT_TRANSFER_RESULT_STATE"] = transferResultStateURL.path
         environment["MOONLIGHT_TRANSFER_PROGRESS_EVENTS"] = "yes"
-        applySelectedHostEnvironment(to: &environment)
+        applyHostEnvironment(for: targetHost, to: &environment)
         if pasteAfterSend || settings.bool("MOONLIGHT_TRANSFER_REVEAL_WINDOWS_DIR") {
             environment["MOONLIGHT_TRANSFER_CONFIRM_TIMEOUT_MS"] = "8000"
         }
@@ -6037,6 +5949,10 @@ exit "${status}"
                 if task.terminationStatus == 0 {
                     let transferResult = SettingsFile.parse(url: transferResultStateURL)
                     try? FileManager.default.removeItem(at: transferResultStateURL)
+                    if let self, self.normalizedHost(self.transferHostAddress()) != self.normalizedHost(targetHost) {
+                        self.setBusy(false, status: "Sent", detail: "\(summary.detail) sent to \(targetHost).")
+                        return
+                    }
                     self?.recordLatestWindowsReceiveState(transferResult)
                     var detail = text?.isEmpty == false ? text! : "\(summary.detail) sent to Windows."
                     let importConfirmed = self?.windowsImportConfirmed(transferResult) == true
@@ -6176,6 +6092,7 @@ exit "${status}"
 
     private func receivePromisedFilesToWindows(_ receivers: [NSFilePromiseReceiver], source: FileDropSource) {
         guard !receivers.isEmpty else { return }
+        let targetHost = transferHostAddress()
 
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("moonlight-promised-drop-\(UUID().uuidString)", isDirectory: true)
@@ -6252,10 +6169,10 @@ exit "${status}"
                 self.setBusy(false, status: "Drop Ready", detail: FileDropReader.dropSummary(for: urls), startQueuedDropsWhenIdle: false)
             }
 
-            if self.queueFileDropIfBusy(urls, source: source, cleanupURLs: [destination]) {
+            if self.queueFileDropIfBusy(urls, source: source, targetHost: targetHost, cleanupURLs: [destination]) {
                 return
             }
-            self.sendFilesToWindows(urls, source: source, cleanupURLs: [destination])
+            self.sendFilesToWindows(urls, source: source, targetHost: targetHost, cleanupURLs: [destination])
         }
     }
 
@@ -6457,10 +6374,11 @@ exit "${status}"
 extension AppDelegate: FileDropViewDelegate {
     func fileDropViewDidReceive(_ urls: [URL], source: FileDropSource) {
         hideMoonlightDropOverlay()
-        if queueFileDropIfBusy(urls, source: source) {
+        let target = transferHostAddress()
+        if queueFileDropIfBusy(urls, source: source, targetHost: target) {
             return
         }
-        sendFilesToWindows(urls, source: source)
+        sendFilesToWindows(urls, source: source, targetHost: target)
     }
 
     func fileDropViewDidReceiveFilePromises(_ receivers: [NSFilePromiseReceiver], source: FileDropSource) {

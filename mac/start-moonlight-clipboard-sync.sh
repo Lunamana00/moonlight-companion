@@ -35,10 +35,8 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-if [[ -f "$config" ]]; then
-  # shellcheck source=/dev/null
-  source "$config"
-fi
+source "${script_dir}/host-config.sh"
+load_companion_config "$config"
 
 ssh_alias_exists() {
   [[ -f "${HOME}/.ssh/config" ]] && awk '
@@ -111,12 +109,14 @@ WINDOWS_SSH_IDENTITY_FILE_XML="$(printf '%s' "$WINDOWS_SSH_IDENTITY_FILE" | sed 
 SSH_ASKPASS_XML="$(printf '%s' "${SSH_ASKPASS:-}" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
 SSH_KEYCHAIN_SERVICE_XML="$(printf '%s' "${WINDOWS_SSH_KEYCHAIN_SERVICE:-}" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
 SSH_KEYCHAIN_ACCOUNT_XML="$(printf '%s' "${WINDOWS_SSH_KEYCHAIN_ACCOUNT:-}" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+MOONLIGHT_COMPANION_TARGET_HOST_XML="$(printf '%s' "${MOONLIGHT_COMPANION_TARGET_HOST:-}" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
 
 mkdir -p "${HOME}/Library/LaunchAgents" "$log_dir" "$runtime_dir"
 cp "$source_sync_script" "$sync_script"
 chmod 700 "$sync_script"
 cp "$source_send_files_script" "$send_files_script"
 chmod 700 "$send_files_script"
+cp "${script_dir}/host-config.sh" "${runtime_dir}/host-config.sh"
 
 normalize_yes_no() {
   case "${1:-}" in
@@ -134,6 +134,12 @@ clip_m2w_remote_port="${MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_PORT:-47331}"
 clip_m2w_local_port="${MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT:-$clip_m2w_remote_port}"
 clip_w2m_remote_port="${MOONLIGHT_CLIPBOARD_WINDOWS_TO_MAC_TCP_PORT:-47332}"
 clip_w2m_local_port="${MOONLIGHT_CLIPBOARD_WINDOWS_TO_MAC_TCP_LOCAL_PORT:-$clip_w2m_remote_port}"
+transfer_socket=""
+transfer_socket_forward=""
+if [[ -n "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]] && transfer_socket="$(companion_transfer_socket "$MOONLIGHT_COMPANION_TARGET_HOST")"; then
+  transfer_socket_forward="    <string>-o</string><string>StreamLocalBindUnlink=yes</string>
+    <string>-L</string><string>${transfer_socket}:127.0.0.1:${clip_m2w_remote_port}</string>"
+fi
 caps_tcp_remote_port="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT:-47321}"
 caps_tcp_local_port="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT:-$caps_tcp_remote_port}"
 helper_timeout_seconds="${MOONLIGHT_CLIPBOARD_HELPER_TIMEOUT_SECONDS:-20}"
@@ -325,6 +331,7 @@ EOF
     <string>-o</string>
     <string>StrictHostKeyChecking=accept-new</string>
 ${ssh_host_override_plist_args}
+${transfer_socket_forward}
     <string>-L</string>
     <string>127.0.0.1:${clip_m2w_local_port}:127.0.0.1:${clip_m2w_remote_port}</string>
     <string>-R</string>
@@ -395,6 +402,10 @@ cat > "$plist" <<EOF
     <string>${send_files_script}</string>
     <key>MOONLIGHT_COMPANION_CONFIG</key>
     <string>${config}</string>
+    <key>MOONLIGHT_COMPANION_TARGET_HOST</key>
+    <string>${MOONLIGHT_COMPANION_TARGET_HOST_XML}</string>
+    <key>MOONLIGHT_CLIPBOARD_TCP_SOCKET</key>
+    <string>${transfer_socket}</string>
     <key>WINDOWS_SSH</key>
     <string>${remote}</string>
     <key>WINDOWS_SSH_HOST_OVERRIDE</key>

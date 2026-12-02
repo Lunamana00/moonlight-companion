@@ -21,10 +21,8 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-if [[ -f "$config" ]]; then
-  # shellcheck source=/dev/null
-  source "$config"
-fi
+source "${script_dir}/host-config.sh"
+load_companion_config "$config"
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
