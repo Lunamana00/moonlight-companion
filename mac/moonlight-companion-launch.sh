@@ -14,7 +14,19 @@ if [[ -f "$config" ]]; then
 fi
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
+WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
+WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
+WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
+WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
+  export SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-force}"
+  export DISPLAY="${DISPLAY:-:0}"
+  WINDOWS_SSH_BATCH_MODE="no"
+fi
 MOONLIGHT_HOST="${MOONLIGHT_HOST:-100.x.y.z}"
+MOONLIGHT_HOST="${MOONLIGHT_COMPANION_STREAM_HOST:-$MOONLIGHT_HOST}"
 MOONLIGHT_APP="${MOONLIGHT_APP:-/Applications/Moonlight.app}"
 MOONLIGHT_STREAM_APP="${MOONLIGHT_STREAM_APP:-Desktop}"
 MOONLIGHT_RESOLUTION="${MOONLIGHT_RESOLUTION:-3456x2234}"
@@ -24,12 +36,14 @@ MOONLIGHT_DISPLAY_MODE="${MOONLIGHT_DISPLAY_MODE:-windowed}"
 MOONLIGHT_DISPLAY_INDEX="${MOONLIGHT_DISPLAY_INDEX:-default}"
 MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS="${MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS:-180}"
 MOONLIGHT_VIDEO_CODEC="${MOONLIGHT_VIDEO_CODEC:-HEVC}"
+MOONLIGHT_HDR="${MOONLIGHT_HDR:-no}"
 MOONLIGHT_CAPTURE_SYSTEM_KEYS="${MOONLIGHT_CAPTURE_SYSTEM_KEYS:-always}"
 MOONLIGHT_ABSOLUTE_MOUSE="${MOONLIGHT_ABSOLUTE_MOUSE:-yes}"
 MOONLIGHT_QUIT_EXISTING="${MOONLIGHT_QUIT_EXISTING:-yes}"
-MOONLIGHT_ACTIVATE_ON_LAUNCH="${MOONLIGHT_ACTIVATE_ON_LAUNCH:-no}"
+MOONLIGHT_ACTIVATE_ON_LAUNCH="${MOONLIGHT_ACTIVATE_ON_LAUNCH:-yes}"
 MOONLIGHT_CAPSLOCK_HANGUL="${MOONLIGHT_CAPSLOCK_HANGUL:-yes}"
 MOONLIGHT_SHORTCUT_REMAP="${MOONLIGHT_SHORTCUT_REMAP:-yes}"
+MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN="${MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN:-yes}"
 MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT:-47321}"
 MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT:-$MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT}"
 MOONLIGHT_CLIPBOARD_TCP="${MOONLIGHT_CLIPBOARD_TCP:-yes}"
@@ -62,13 +76,64 @@ normalize_yes_no() {
   esac
 }
 
-ssh_opts=(
+base_ssh_opts=(
   -q
-  -o BatchMode=yes
+  -o "BatchMode=${WINDOWS_SSH_BATCH_MODE:-yes}"
   -o ConnectTimeout=7
   -o LogLevel=ERROR
   -o StrictHostKeyChecking=accept-new
 )
+ssh_opts=("${base_ssh_opts[@]}")
+
+configure_ssh_options() {
+  ssh_opts=("${base_ssh_opts[@]}")
+  if [[ -n "$WINDOWS_SSH_PORT" ]]; then
+    ssh_opts+=(-p "$WINDOWS_SSH_PORT")
+  fi
+  if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then
+    ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE")
+  fi
+  if [[ -n "$WINDOWS_SSH_USER" ]]; then
+    ssh_opts+=(-o "User=${WINDOWS_SSH_USER}")
+  fi
+  if [[ "${WINDOWS_SSH_AUTH_METHOD:-config}" == "password" ]]; then
+    ssh_opts+=(-o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+  fi
+  if [[ -n "${WINDOWS_SSH_HOST_OVERRIDE:-}" ]]; then
+    ssh_opts+=(-o "HostName=${WINDOWS_SSH_HOST_OVERRIDE}")
+  fi
+}
+
+probe_ssh_connection() {
+  ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
+    "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output moonlight-companion-ssh-ok\"" \
+    2>/dev/null | tr -d '\r' | grep -qx "moonlight-companion-ssh-ok"
+}
+
+select_windows_ssh_target() {
+  configure_ssh_options
+  if [[ -z "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
+    if probe_ssh_connection; then
+      return 0
+    fi
+    return 1
+  fi
+
+  if probe_ssh_connection; then
+    log "using WINDOWS_SSH credentials for current Moonlight host ${MOONLIGHT_COMPANION_TARGET_HOST}"
+    return 0
+  fi
+
+  log "WINDOWS_SSH credentials could not reach ${MOONLIGHT_COMPANION_TARGET_HOST}; trying system SSH credentials"
+  WINDOWS_SSH="${WINDOWS_SSH_FALLBACK_TARGET:-${MOONLIGHT_COMPANION_TARGET_HOST}}"
+  WINDOWS_SSH_HOST_OVERRIDE=""
+  configure_ssh_options
+  if probe_ssh_connection; then
+    log "using system SSH credentials for current Moonlight host ${WINDOWS_SSH}"
+    return 0
+  fi
+  return 1
+}
 
 start_mac_clipboard_sync() {
   log "starting Mac clipboard sync"
@@ -85,6 +150,17 @@ start_mac_clipboard_sync() {
     MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT" \
     MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT" \
     WINDOWS_SSH="$WINDOWS_SSH" \
+    WINDOWS_SSH_PORT="$WINDOWS_SSH_PORT" \
+    WINDOWS_SSH_IDENTITY_FILE="$WINDOWS_SSH_IDENTITY_FILE" \
+    WINDOWS_SSH_USER="$WINDOWS_SSH_USER" \
+    WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}" \
+    WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}" \
+    WINDOWS_SSH_KEYCHAIN_SERVICE="${WINDOWS_SSH_KEYCHAIN_SERVICE:-}" \
+    WINDOWS_SSH_KEYCHAIN_ACCOUNT="${WINDOWS_SSH_KEYCHAIN_ACCOUNT:-}" \
+    SSH_ASKPASS="${SSH_ASKPASS:-}" \
+    SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-}" \
+    DISPLAY="${DISPLAY:-}" \
+    WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
     "${script_dir}/start-moonlight-clipboard-sync.sh" >> "$log_path" 2>&1
 }
 
@@ -292,6 +368,12 @@ launch_moonlight() {
     --video-codec "$MOONLIGHT_VIDEO_CODEC"
   )
 
+  if [[ "$(normalize_yes_no "$MOONLIGHT_HDR")" == "yes" ]]; then
+    args+=(--hdr)
+  else
+    args+=(--no-hdr)
+  fi
+
   if [[ "$MOONLIGHT_ABSOLUTE_MOUSE" == "yes" ]]; then
     args+=(--absolute-mouse)
   fi
@@ -304,7 +386,120 @@ launch_moonlight() {
   else
     open -g -n "$MOONLIGHT_APP" --args "${args[@]}"
   fi
+  activate_moonlight_after_launch &
   position_moonlight_window &
+}
+
+activate_moonlight_after_launch() {
+  if [[ "$(normalize_yes_no "$MOONLIGHT_ACTIVATE_ON_LAUNCH")" != "yes" ]]; then
+    return 0
+  fi
+  for _ in {1..30}; do
+    if pgrep -x "Moonlight" >/dev/null 2>&1 && \
+      osascript -e 'tell application "Moonlight" to activate' >/dev/null 2>&1; then
+      log "Moonlight activated after launch"
+      return 0
+    fi
+    sleep 0.1
+  done
+  log "Moonlight activation after launch timed out"
+}
+
+start_background_services() {
+  (
+    set +e
+    if ! select_windows_ssh_target; then
+      log "background services failed: no SSH credentials could reach the current Moonlight host"
+      exit 1
+    fi
+
+    agent_check='$agents = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*windows-clipboard-agent.ps1*" }); if ($agents.Count -gt 0) { exit 0 } else { exit 1 }'
+    agent_check_encoded="$(printf '%s' "$agent_check" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+    if ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${agent_check_encoded}" >/dev/null 2>&1; then
+      log "Windows clipboard agent already running; deployment skipped"
+    else
+      log "deploying Windows clipboard agent to ${WINDOWS_SSH} in background"
+      if ! MOONLIGHT_COMPANION_CONFIG="$config" \
+        WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
+        WINDOWS_SSH_PORT="$WINDOWS_SSH_PORT" \
+        WINDOWS_SSH_IDENTITY_FILE="$WINDOWS_SSH_IDENTITY_FILE" \
+        WINDOWS_SSH_USER="$WINDOWS_SSH_USER" \
+        WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}" \
+        WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}" \
+        WINDOWS_SSH_KEYCHAIN_SERVICE="${WINDOWS_SSH_KEYCHAIN_SERVICE:-}" \
+        WINDOWS_SSH_KEYCHAIN_ACCOUNT="${WINDOWS_SSH_KEYCHAIN_ACCOUNT:-}" \
+        SSH_ASKPASS="${SSH_ASKPASS:-}" \
+        SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-}" \
+        DISPLAY="${DISPLAY:-}" \
+        "${script_dir}/deploy-windows-agent.sh" >> "$log_path" 2>&1; then
+        log "background services failed: Windows clipboard agent deployment failed"
+        exit 1
+      fi
+    fi
+
+    if ! start_mac_clipboard_sync; then
+      log "background services failed: Mac clipboard and SSH tunnel startup failed"
+      exit 1
+    fi
+    log "background services ready"
+  ) >> "$log_path" 2>&1 </dev/null &
+  log "background services starting"
+}
+
+start_keyboard_helper_before_stream() {
+  if [[ "$(normalize_yes_no "$MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN")" != "yes" ]]; then
+    return 0
+  fi
+  log "starting fullscreen mouse keyboard helper before Moonlight"
+  if MOONLIGHT_COMPANION_CONFIG="$config" \
+    MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN="$MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN" \
+    MOONLIGHT_CAPSLOCK_HANGUL="$MOONLIGHT_CAPSLOCK_HANGUL" \
+    MOONLIGHT_SHORTCUT_REMAP="$MOONLIGHT_SHORTCUT_REMAP" \
+    MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT" \
+    MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT" \
+    "${script_dir}/start-moonlight-keyboard-helper.sh" >> "$log_path" 2>&1; then
+    log "fullscreen mouse keyboard helper ready"
+  else
+    log "fullscreen mouse keyboard helper failed to start; continuing Moonlight launch"
+  fi
+}
+
+check_background_services() {
+  local probe_output probe_status
+
+  if ! command -v ssh >/dev/null 2>&1; then
+    echo "automatic services unavailable: ssh is not installed" >&2
+    return 1
+  fi
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "automatic services unavailable: swiftc is not installed" >&2
+    return 1
+  fi
+
+  if ! select_windows_ssh_target; then
+    echo "automatic services unavailable: no SSH credentials could reach the current Moonlight host" >&2
+    return 1
+  fi
+
+  # The agent must be able to start in the logged-in GUI session. An SSH shell
+  # alone is insufficient because clipboard and keyboard APIs need that session.
+  local capability_probe
+  capability_probe='$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"; $commands = @("powershell.exe", "wscript.exe"); foreach ($name in $commands) { if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { throw "missing command: $name" } }; $computer = Get-CimInstance Win32_ComputerSystem; if (-not $computer.UserName) { throw "no interactive Windows user is logged in" }; $loggedInUser = ($computer.UserName -split "\\")[-1]; if ($loggedInUser -ine $env:USERNAME) { throw "SSH user $env:USERNAME is not the logged-in GUI user $($computer.UserName)" }; $startup = [Environment]::GetFolderPath("Startup"); if (-not $startup -or -not (Test-Path -LiteralPath $startup)) { throw "Startup folder is unavailable" }; $dir = Join-Path $env:USERPROFILE ".moonlight-clipboard-sync"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; if (-not (Test-Path -LiteralPath $dir)) { throw "Companion work directory is unavailable" }; Write-Output "moonlight-companion-ready"'
+  local capability_encoded
+  capability_encoded="$(printf '%s' "$capability_probe" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+  set +e
+  probe_output="$(ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${capability_encoded}" 2>&1)"
+  probe_status=$?
+  set -e
+  probe_output="${probe_output//$'\r'/}"
+  if [[ "$probe_status" -ne 0 ]] || ! printf '%s\n' "$probe_output" | grep -qx "moonlight-companion-ready"; then
+    if [[ -n "$probe_output" ]]; then
+      echo "automatic services unavailable: Windows GUI session probe failed: $(printf '%s\n' "$probe_output" | tail -1)" >&2
+    else
+      echo "automatic services unavailable: Windows GUI session probe failed" >&2
+    fi
+    return 1
+  fi
 }
 
 main() {
@@ -317,22 +512,31 @@ main() {
       stop_moonlight
       exit 0
       ;;
+    start-services)
+      start_keyboard_helper_before_stream
+      start_background_services
+      exit 0
+      ;;
+    check-services)
+      check_background_services
+      exit $?
+      ;;
+    stop-services)
+      "${script_dir}/stop-moonlight-clipboard-sync.sh"
+      exit 0
+      ;;
     *)
-      echo "usage: $0 [start|stop-moonlight]" >&2
+      echo "usage: $0 [start|stop-moonlight|start-services|check-services|stop-services]" >&2
       exit 2
       ;;
   esac
 
-  if ! ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null; then
-    echo "Passwordless SSH to ${WINDOWS_SSH} failed. Run Setup Moonlight Clipboard SSH first." >&2
-    exit 1
-  fi
-
-  log "deploying Windows clipboard agent to ${WINDOWS_SSH}"
-  MOONLIGHT_COMPANION_CONFIG="$config" "${script_dir}/deploy-windows-agent.sh" >> "$log_path" 2>&1
-  start_mac_clipboard_sync
+  start_keyboard_helper_before_stream
   launch_moonlight
-  log "ready"
+
+  # Streaming does not depend on SSH, so bring up the picture before sidecars.
+  start_background_services
+  log "Moonlight launched; clipboard and SSH services starting in background"
 }
 
 main "$@"

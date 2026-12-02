@@ -77,6 +77,92 @@ func sendControlShortcut(keyCode: Int64, flags: CGEventFlags) {
     }
 }
 
+func sendGameMouseModeShortcut() -> Bool {
+    guard AXIsProcessTrusted() else {
+        log("game mouse shortcut unavailable: Accessibility permission is missing")
+        return false
+    }
+    guard let moonlight = NSRunningApplication.runningApplications(
+        withBundleIdentifier: moonlightBundleIdentifier
+    ).first else {
+        log("game mouse shortcut unavailable: Moonlight is not running")
+        return false
+    }
+
+    // Target the whole shortcut at Moonlight. Posting only an M event with
+    // modifier flags to the global HID stream can leak M into the remote app.
+    let sequence: [(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags)] = [
+        (59, true, [.maskControl]),
+        (58, true, [.maskControl, .maskAlternate]),
+        (56, true, [.maskControl, .maskAlternate, .maskShift]),
+        (46, true, [.maskControl, .maskAlternate, .maskShift]),
+        (46, false, [.maskControl, .maskAlternate, .maskShift]),
+        (56, false, [.maskControl, .maskAlternate]),
+        (58, false, [.maskControl]),
+        (59, false, [])
+    ]
+    for item in sequence {
+        guard let event = CGEvent(
+            keyboardEventSource: syntheticSource,
+            virtualKey: item.keyCode,
+            keyDown: item.down
+        ) else {
+            log("game mouse shortcut unavailable: could not create keyboard events")
+            return false
+        }
+        event.flags = item.flags
+        event.postToPid(moonlight.processIdentifier)
+    }
+
+    log("posted Control+Option+Shift+M sequence directly to Moonlight pid=\(moonlight.processIdentifier)")
+    return true
+}
+
+func startMouseModeControlServer() {
+    let serverFD = socket(AF_INET, SOCK_STREAM, 0)
+    guard serverFD >= 0 else {
+        log("mouse mode control socket creation failed")
+        return
+    }
+
+    var reuseAddress: Int32 = 1
+    setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &reuseAddress, socklen_t(MemoryLayout<Int32>.size))
+
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = in_port_t(47322).bigEndian
+    inet_pton(AF_INET, "127.0.0.1", &address.sin_addr)
+
+    let bound = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+            Darwin.bind(serverFD, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bound == 0, listen(serverFD, 4) == 0 else {
+        log("mouse mode control server failed to bind 127.0.0.1:47322")
+        Darwin.close(serverFD)
+        return
+    }
+
+    DispatchQueue.global(qos: .utility).async {
+        log("mouse mode control server listening on 127.0.0.1:47322")
+        while true {
+            let clientFD = accept(serverFD, nil, nil)
+            guard clientFD >= 0 else { continue }
+
+            var buffer = [UInt8](repeating: 0, count: 64)
+            let count = recv(clientFD, &buffer, buffer.count, 0)
+            let command = count > 0 ? String(decoding: buffer.prefix(count), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let succeeded = command == "toggle-game-mouse" && sendGameMouseModeShortcut()
+            let response = succeeded ? "ok\n" : "error\n"
+            _ = response.withCString { send(clientFD, $0, strlen($0), 0) }
+            Darwin.close(clientFD)
+        }
+    }
+}
+
 final class CapsLockTcpSender {
     private let host: String
     private let port: UInt16
@@ -188,6 +274,10 @@ if CommandLine.arguments.contains("--send-once") {
     exit(toggleSender.sendToggle() ? 0 : 1)
 }
 
+if CommandLine.arguments.contains("--toggle-game-mouse") {
+    exit(sendGameMouseModeShortcut() ? 0 : 1)
+}
+
 let callback: CGEventTapCallBack = { _, type, event, _ in
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
@@ -271,6 +361,7 @@ CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
 CGEvent.tapEnable(tap: eventTap, enable: true)
 
 log("Moonlight keyboard sync started; capsLockHangul=\(capsLockHangulEnabled), shortcutRemap=\(shortcutRemapEnabled)")
+startMouseModeControlServer()
 if capsLockHangulEnabled {
     senderQueue.async {
         toggleSender.connectIfNeeded()

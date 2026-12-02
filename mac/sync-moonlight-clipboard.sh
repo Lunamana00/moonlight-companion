@@ -24,6 +24,18 @@ else
   remote="windows-user@100.x.y.z"
 fi
 
+WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
+WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
+WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
+WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
+  export SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-force}"
+  export DISPLAY="${DISPLAY:-:0}"
+  WINDOWS_SSH_BATCH_MODE="no"
+fi
+
 runtime_dir="${MOONLIGHT_CLIPBOARD_RUNTIME_DIR:-${HOME}/Library/Application Support/MoonlightClipboardSync}"
 helper="${MOONLIGHT_CLIPBOARD_HELPER:-${runtime_dir}/moonclipctl}"
 file_sender="${MOONLIGHT_FILE_SENDER:-${script_dir}/send-files-to-windows.sh}"
@@ -59,13 +71,22 @@ remote_windows_file_clipboard_failure_state="${remote_dir}/windows-file-clipboar
 
 ssh_opts=(
   -q
-  -o BatchMode=yes
+  -o "BatchMode=${WINDOWS_SSH_BATCH_MODE}"
   -o ConnectTimeout=5
   -o LogLevel=ERROR
   -o ServerAliveInterval=15
   -o ServerAliveCountMax=2
   -o StrictHostKeyChecking=accept-new
 )
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-p "$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
+if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  ssh_opts+=(-o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+fi
+if [[ -n "${WINDOWS_SSH_HOST_OVERRIDE:-}" ]]; then
+  ssh_opts+=(-o "HostName=${WINDOWS_SSH_HOST_OVERRIDE}")
+fi
 
 scp_opts=("${ssh_opts[@]}")
 

@@ -14,6 +14,18 @@ if [[ -f "$config" ]]; then
 fi
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
+WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
+WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
+WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}"
+WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
+WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
+  export SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-force}"
+  export DISPLAY="${DISPLAY:-:0}"
+  WINDOWS_SSH_BATCH_MODE="no"
+fi
 MOONLIGHT_CLIPBOARD_TCP="${MOONLIGHT_CLIPBOARD_TCP:-yes}"
 MOONLIGHT_CLIPBOARD_MAX_BYTES="${MOONLIGHT_CLIPBOARD_MAX_BYTES:-52428800}"
 MOONLIGHT_CLIPBOARD_WINDOWS_TO_MAC_TCP_PORT="${MOONLIGHT_CLIPBOARD_WINDOWS_TO_MAC_TCP_PORT:-47332}"
@@ -39,7 +51,7 @@ tcp_helper_rebuilt="no"
 
 ssh_opts=(
   -q
-  -o BatchMode=yes
+  -o "BatchMode=${WINDOWS_SSH_BATCH_MODE}"
   -o ConnectTimeout=5
   -o LogLevel=ERROR
   -o ServerAliveInterval=15
@@ -47,6 +59,14 @@ ssh_opts=(
   -o StrictHostKeyChecking=accept-new
 )
 
+scp_opts=("${ssh_opts[@]}")
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-p "$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
+if [[ -n "$WINDOWS_SSH_HOST_OVERRIDE" ]]; then ssh_opts+=(-o "HostName=$WINDOWS_SSH_HOST_OVERRIDE"); fi
+if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  ssh_opts+=(-o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+fi
 scp_opts=("${ssh_opts[@]}")
 
 remote_dir=".moonlight-clipboard-sync"
