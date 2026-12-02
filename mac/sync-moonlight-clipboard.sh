@@ -78,7 +78,7 @@ ssh_opts=(
   -o ServerAliveCountMax=2
   -o StrictHostKeyChecking=accept-new
 )
-if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-p "$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-o "Port=$WINDOWS_SSH_PORT"); fi
 if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
 if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then

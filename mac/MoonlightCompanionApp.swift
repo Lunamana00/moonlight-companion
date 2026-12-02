@@ -1671,13 +1671,8 @@ exit "${status}"
             }
             return [state, "selected-host: \(settings["MOONLIGHT_HOST"])"].joined(separator: "\n")
         case "start", "start-moonlight":
-            if let address = arguments.dropFirst().first, !address.isEmpty {
-                _ = selectHost(address: address)
-                if textFields["MOONLIGHT_HOST"]?.stringValue != address {
-                    settings["MOONLIGHT_HOST"] = address
-                    textFields["MOONLIGHT_HOST"]?.stringValue = address
-                    updateWindowsSSHTargetLabel(address)
-                }
+            if let address = arguments.dropFirst().first, !selectHost(address: address) {
+                return "error: host not found: \(address)"
             }
             startMoonlight()
             return "starting moonlight"
@@ -2851,10 +2846,9 @@ exit "${status}"
 
     @objc private func startMoonlightFromStatusItem(_ sender: NSMenuItem) {
         guard let address = sender.representedObject as? String else { return }
-        if !selectHost(address: address) {
-            settings["MOONLIGHT_HOST"] = address
-            textFields["MOONLIGHT_HOST"]?.stringValue = address
-            updateWindowsSSHTargetLabel(address)
+        guard selectHost(address: address) else {
+            showFailure("Host not found: \(address)")
+            return
         }
         startMoonlight()
     }
@@ -3146,7 +3140,8 @@ exit "${status}"
     }
 
     private func selectHost(address: String) -> Bool {
-        guard let popup = hostPopup,
+        guard !CompanionHostRecord.normalizedAddress(address).isEmpty,
+              let popup = hostPopup,
               let values = popupValues["MOONLIGHT_HOST"],
               let index = values.firstIndex(where: { CompanionHostRecord.normalizedAddress($0) == CompanionHostRecord.normalizedAddress(address) }) else {
             return false
