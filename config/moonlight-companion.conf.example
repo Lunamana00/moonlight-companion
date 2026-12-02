@@ -1,6 +1,9 @@
 # Moonlight Companion settings
 
 WINDOWS_SSH="moonlight-windows"
+# Optional global SSH fallback settings. Per-host settings in Manage Hosts take precedence.
+WINDOWS_SSH_USER=""
+WINDOWS_SSH_AUTH_METHOD="config" # config, key, or password
 MOONLIGHT_HOST="100.x.y.z"
 MOONLIGHT_APP="/Applications/Moonlight.app"
 MOONLIGHT_STREAM_APP="Desktop"
@@ -12,12 +15,21 @@ MOONLIGHT_DISPLAY_MODE="windowed"
 MOONLIGHT_DISPLAY_INDEX="default"
 MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS="180"
 MOONLIGHT_VIDEO_CODEC="HEVC"
+MOONLIGHT_HDR="no"
 MOONLIGHT_CAPTURE_SYSTEM_KEYS="always"
 MOONLIGHT_ABSOLUTE_MOUSE="yes"
+# Automatically toggle Moonlight's Control+Option+Shift+M mouse mode when the stream enters/leaves fullscreen.
+MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN="yes"
 MOONLIGHT_QUIT_EXISTING="yes"
 MOONLIGHT_COMPANION_SHOW_WINDOW_ON_LAUNCH="no"
+MOONLIGHT_COMPANION_START_AT_LOGIN="no"
+MOONLIGHT_COMPANION_START_HIDDEN="yes"
+MOONLIGHT_COMPANION_SHOW_DOCK_ICON="yes"
+MOONLIGHT_COMPANION_SHOW_STATUS_ITEM="no"
+# system, zh-Hans, zh-Hant, ja, ko, or en
+MOONLIGHT_COMPANION_LANGUAGE="system"
 MOONLIGHT_COMPANION_ACTIVATE_ON_LAUNCH="no"
-MOONLIGHT_ACTIVATE_ON_LAUNCH="no"
+MOONLIGHT_ACTIVATE_ON_LAUNCH="yes"
 
 # Map Caps Lock to the Windows Korean IME Han/Eng toggle inside Moonlight.
 MOONLIGHT_CAPSLOCK_HANGUL="yes"

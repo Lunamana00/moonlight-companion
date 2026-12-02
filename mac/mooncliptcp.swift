@@ -15,7 +15,7 @@ enum ClipTcpError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .usage:
-            return "usage: mooncliptcp send <host> <port> <zip-path> | listen <host> <port> <runtime-dir> <helper> <max-bytes> <log-path>"
+            return "usage: mooncliptcp send <host> <port> <zip-path> | send-socket <socket-path> <zip-path> | listen <host> <port> <runtime-dir> <helper> <max-bytes> <log-path>"
         case .invalidPort:
             return "invalid-port"
         case .unsupportedHost(let host):
@@ -70,8 +70,8 @@ func sha256Hex(file path: String) throws -> String {
     try sha256Hex(Data(contentsOf: URL(fileURLWithPath: path)))
 }
 
-func makeSocket() throws -> Int32 {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
+func makeSocket(family: Int32 = AF_INET) throws -> Int32 {
+    let fd = socket(family, SOCK_STREAM, 0)
     if fd < 0 {
         throw ClipTcpError.socket("socket failed")
     }
@@ -95,8 +95,8 @@ func sockaddr(host: String, port: UInt16) throws -> sockaddr_in {
 }
 
 func connectSocket(host: String, port: UInt16) throws -> Int32 {
-    let fd = try makeSocket()
     var address = try sockaddr(host: host, port: port)
+    let fd = try makeSocket()
     let result = withUnsafePointer(to: &address) { pointer in
         pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
             Darwin.connect(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -108,6 +108,28 @@ func connectSocket(host: String, port: UInt16) throws -> Int32 {
         throw ClipTcpError.socket("connect failed")
     }
 
+    return fd
+}
+
+func connectSocket(path: String) throws -> Int32 {
+    var address = sockaddr_un()
+    let bytes = Array(path.utf8) + [UInt8(0)]
+    guard !path.isEmpty, bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
+        throw ClipTcpError.socket("invalid tunnel socket path")
+    }
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+    let fd = try makeSocket(family: AF_UNIX)
+    let result = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: Darwin.sockaddr.self, capacity: 1) {
+            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+    guard result == 0 else {
+        Darwin.close(fd)
+        throw ClipTcpError.socket("host tunnel unavailable")
+    }
     return fd
 }
 
@@ -780,9 +802,9 @@ func receiveOne(fd: Int32, runtimeDir: String, helper: String, maxBytes: UInt64,
     }
 }
 
-func sendPayload(host: String, port: UInt16, zipPath: String) throws -> [String: String]? {
+func sendPayload(zipPath: String, connect: () throws -> Int32) throws -> [String: String]? {
     let data = try Data(contentsOf: URL(fileURLWithPath: zipPath))
-    let fd = try connectSocket(host: host, port: port)
+    let fd = try connect()
     defer { Darwin.close(fd) }
 
     let header = "MOONCLIP 1 \(data.count)\n"
@@ -829,10 +851,17 @@ do {
         try runAckPathOutputSelfTest()
     case "send":
         guard CommandLine.arguments.count == 5 else { throw ClipTcpError.usage }
-        if let ack = try sendPayload(
-            host: CommandLine.arguments[2],
-            port: try parsePort(CommandLine.arguments[3]),
-            zipPath: CommandLine.arguments[4]) {
+        let port = try parsePort(CommandLine.arguments[3])
+        let ack = try sendPayload(zipPath: CommandLine.arguments[4]) {
+            try connectSocket(host: CommandLine.arguments[2], port: port)
+        }
+        if let ack { print(ackOutputLines(ack).joined(separator: "\n")) }
+    case "send-socket":
+        guard CommandLine.arguments.count == 4 else { throw ClipTcpError.usage }
+        let ack = try sendPayload(zipPath: CommandLine.arguments[3]) {
+            try connectSocket(path: CommandLine.arguments[2])
+        }
+        if let ack {
             print(ackOutputLines(ack).joined(separator: "\n"))
         }
     case "listen":

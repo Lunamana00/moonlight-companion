@@ -8,12 +8,21 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-if [[ -f "$config" ]]; then
-  # shellcheck source=/dev/null
-  source "$config"
-fi
+source "${script_dir}/host-config.sh"
+load_companion_config "$config"
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
+WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
+WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
+WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
+WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
+  export SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-force}"
+  export DISPLAY="${DISPLAY:-:0}"
+  WINDOWS_SSH_BATCH_MODE="no"
+fi
 MOONLIGHT_CLIPBOARD_TCP="${MOONLIGHT_CLIPBOARD_TCP:-yes}"
 MOONLIGHT_CLIPBOARD_MAX_BYTES="${MOONLIGHT_CLIPBOARD_MAX_BYTES:-52428800}"
 MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_PORT="${MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_PORT:-47331}"
@@ -38,13 +47,20 @@ remote_direct_script="${remote_dir}/mac-to-windows-direct.ps1"
 
 ssh_opts=(
   -q
-  -o BatchMode=yes
+  -o "BatchMode=${WINDOWS_SSH_BATCH_MODE}"
   -o ConnectTimeout=5
   -o LogLevel=ERROR
   -o ServerAliveInterval=15
   -o ServerAliveCountMax=2
   -o StrictHostKeyChecking=accept-new
 )
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-o "Port=$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
+if [[ -n "${WINDOWS_SSH_HOST_OVERRIDE:-}" ]]; then ssh_opts+=(-o "HostName=$WINDOWS_SSH_HOST_OVERRIDE"); fi
+if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
+  ssh_opts+=(-o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+fi
 
 scp_opts=("${ssh_opts[@]}")
 
@@ -456,9 +472,14 @@ ensure_helpers() {
 send_zip() {
   local zip_path="$1"
   if [[ "$(normalize_yes_no "$MOONLIGHT_CLIPBOARD_TCP")" == "yes" && -x "$tcp_helper" ]]; then
-    local output
+    local output socket_path
+    local tcp_destination=(send 127.0.0.1 "$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT")
+    if [[ -n "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
+      socket_path="$(companion_transfer_socket "$MOONLIGHT_COMPANION_TARGET_HOST")" || socket_path=""
+      tcp_destination=(send-socket "$socket_path")
+    fi
     progress "Sending payload over the live TCP clipboard channel."
-    if output="$("$tcp_helper" send 127.0.0.1 "$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT" "$zip_path" 2>/dev/null)"; then
+    if output="$("$tcp_helper" "${tcp_destination[@]}" "$zip_path" 2>/dev/null)"; then
       tcp_ack_state="$output"
       transport="tcp"
       return 0

@@ -17,12 +17,19 @@ mkdir -p "$macos_dir" "$resources_dir/mac" "$resources_dir/windows" "$resources_
 swiftc \
   "${repo_dir}/mac/MoonlightCompanionApp.swift" \
   -o "${macos_dir}/${executable_name}" \
-  -framework AppKit
+  -framework AppKit \
+  -framework Security
+
+swiftc \
+  "${repo_dir}/mac/moonlight-companion-cli.swift" \
+  -o "${macos_dir}/moonlight-companion"
 
 cp \
   "${repo_dir}/mac/moonlight-companion-launch.sh" \
+  "${repo_dir}/mac/host-config.sh" \
   "${repo_dir}/mac/deploy-windows-agent.sh" \
   "${repo_dir}/mac/start-moonlight-clipboard-sync.sh" \
+  "${repo_dir}/mac/start-moonlight-keyboard-helper.sh" \
   "${repo_dir}/mac/copy-windows-receive-to-clipboard.sh" \
   "${repo_dir}/mac/open-windows-receive-folder.sh" \
   "${repo_dir}/mac/send-files-to-windows.sh" \
@@ -30,11 +37,14 @@ cp \
   "${repo_dir}/mac/status-moonlight-clipboard-sync.sh" \
   "${repo_dir}/mac/stop-moonlight-clipboard-sync.sh" \
   "${repo_dir}/mac/sync-moonlight-clipboard.sh" \
+  "${repo_dir}/mac/ssh-keychain-askpass.sh" \
   "${repo_dir}/mac/moonclipctl.swift" \
   "${repo_dir}/mac/mooncliptcp.swift" \
   "${repo_dir}/mac/mooncapsync.swift" \
   "${resources_dir}/mac/"
 chmod 755 "${resources_dir}/mac/"*.sh
+
+"${repo_dir}/scripts/build-mac-icon.sh" "$app_path"
 
 cp \
   "${repo_dir}/windows/windows-clipboard-agent.ps1" \
@@ -65,6 +75,8 @@ cat > "${contents_dir}/Info.plist" <<EOF
   <string>Moonlight Companion</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>CFBundleIconFile</key>
+  <string>MoonlightCompanion</string>
   <key>CFBundleShortVersionString</key>
   <string>0.3.0</string>
   <key>CFBundleVersion</key>
