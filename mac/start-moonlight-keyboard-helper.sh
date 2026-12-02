@@ -38,7 +38,7 @@ caps_tcp_local_port="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT:-${MOONLIGHT_CAP
 mkdir -p "$caps_app_macos" "${HOME}/Library/LaunchAgents" "$log_dir"
 if [[ ! -x "$caps_helper" || "$source_helper" -nt "$caps_helper" ]]; then
   command -v swiftc >/dev/null 2>&1 || { echo "swiftc is required to build the keyboard helper." >&2; exit 1; }
-  swiftc "$source_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices
+  swiftc "$source_helper" -o "$caps_helper" -framework AppKit -framework ApplicationServices -framework Carbon -framework IOKit
 fi
 chmod 700 "$caps_helper"
 
@@ -78,6 +78,7 @@ if ! /usr/bin/nc -z -w 1 127.0.0.1 47322 >/dev/null 2>&1; then
   <key>Label</key><string>${label}</string>
   <key>ProgramArguments</key><array><string>${caps_helper}</string></array>
   <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>${log_dir}/moonlight-capslock-hangul.out.log</string>
   <key>StandardErrorPath</key><string>${log_dir}/moonlight-capslock-hangul.log</string>
   <key>EnvironmentVariables</key><dict>

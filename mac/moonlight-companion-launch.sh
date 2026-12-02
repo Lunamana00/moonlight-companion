@@ -113,10 +113,8 @@ probe_ssh_connection() {
 select_windows_ssh_target() {
   configure_ssh_options
   if [[ -z "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
-    if probe_ssh_connection; then
-      return 0
-    fi
-    return 1
+    select_windows_ssh
+    return
   fi
 
   if probe_ssh_connection; then
@@ -133,6 +131,45 @@ select_windows_ssh_target() {
     return 0
   fi
   return 1
+}
+
+ssh_ready() {
+  ssh "${ssh_opts[@]}" "$1" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null
+}
+
+select_windows_ssh() {
+  local configured="$WINDOWS_SSH"
+  if [[ "$configured" == "moonlight-windows" && "$MOONLIGHT_HOST" != "$configured" ]] && ssh_ready "$MOONLIGHT_HOST"; then
+    WINDOWS_SSH="$MOONLIGHT_HOST"
+  elif ssh_ready "$configured"; then
+    WINDOWS_SSH="$configured"
+  elif [[ "$MOONLIGHT_HOST" != "$configured" ]] && ssh_ready "$MOONLIGHT_HOST"; then
+    WINDOWS_SSH="$MOONLIGHT_HOST"
+  else
+    return 1
+  fi
+}
+
+run_ssh_target_selection_self_test() {
+  ssh_ready() { [[ "$1" == "ITEMHW" ]]; }
+  WINDOWS_SSH="moonlight-windows"
+  MOONLIGHT_HOST="ITEMHW"
+  select_windows_ssh
+  [[ "$WINDOWS_SSH" == "ITEMHW" ]] || return 1
+
+  ssh_ready() { [[ "$1" == "5070lab" ]]; }
+  WINDOWS_SSH="5070lab"
+  MOONLIGHT_HOST="LAB5070"
+  select_windows_ssh
+  [[ "$WINDOWS_SSH" == "5070lab" ]] || return 1
+
+  ssh_ready() { return 1; }
+  WINDOWS_SSH="stale"
+  MOONLIGHT_HOST="offline"
+  if select_windows_ssh; then
+    return 1
+  fi
+  echo "ssh target selection self-test ok"
 }
 
 start_mac_clipboard_sync() {
@@ -525,8 +562,12 @@ main() {
       "${script_dir}/stop-moonlight-clipboard-sync.sh"
       exit 0
       ;;
+    self-test-ssh-target-selection)
+      run_ssh_target_selection_self_test
+      exit
+      ;;
     *)
-      echo "usage: $0 [start|stop-moonlight|start-services|check-services|stop-services]" >&2
+      echo "usage: $0 [start|stop-moonlight|start-services|check-services|stop-services|self-test-ssh-target-selection]" >&2
       exit 2
       ;;
   esac

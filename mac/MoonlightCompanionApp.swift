@@ -598,6 +598,10 @@ private func moonlightMacReceiveSummaryNames(_ summary: String, count: Int) -> S
     return String(summary.dropFirst(prefix.count))
 }
 
+private func moonlightWindowsSSH(previousHost: String, previousSSH: String, host: String, ssh: String) -> String {
+    !host.isEmpty && host != previousHost && ssh == previousSSH ? host : ssh
+}
+
 struct CompanionSettings {
     static let orderedKeys = [
         "WINDOWS_SSH",
@@ -1254,6 +1258,9 @@ private enum MoonlightHostDiscovery {
     }
 
     private static func pairedHosts() -> [CompanionHostRecord] {
+        if let values = UserDefaults.standard.persistentDomain(forName: "com.moonlight-stream.Moonlight") {
+            return pairedHosts(in: values)
+        }
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences/com.moonlight-stream.Moonlight.plist")
         guard let data = try? Data(contentsOf: url),
@@ -1261,7 +1268,10 @@ private enum MoonlightHostDiscovery {
               let values = plist as? [String: Any] else {
             return []
         }
+        return pairedHosts(in: values)
+    }
 
+    static func pairedHosts(in values: [String: Any]) -> [CompanionHostRecord] {
         let count: Int
         if let number = values["hosts.size"] as? NSNumber {
             count = number.intValue
@@ -1274,6 +1284,7 @@ private enum MoonlightHostDiscovery {
 
         var hosts: [CompanionHostRecord] = []
         for index in 1...count {
+            guard let certificate = values["hosts.\(index).srvcert"] as? Data, !certificate.isEmpty else { continue }
             func string(_ suffix: String) -> String {
                 values["hosts.\(index).\(suffix)"] as? String ?? ""
             }
@@ -1452,7 +1463,7 @@ private enum MoonlightHostDiscovery {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSComboBoxDelegate {
     private static let transferProgressPrefix = "__MOONLIGHT_COMPANION_PROGRESS__ "
     private static let queuedDropDetailMarker = " Queued drop: "
     private static let cancellableShellWrapper = #"""
@@ -1497,7 +1508,7 @@ exit "${status}"
     private var refreshHostsButton: NSButton!
     private weak var wakeSelectedHostButton: NSButton?
     private var hosts: [CompanionHostRecord] = []
-    private var hostPopup: NSPopUpButton?
+    private var hostPopup: NSComboBox?
     private var hostManagerWindow: NSWindow?
     private var hostManagerPopup: NSPopUpButton?
     private var hostEditorFields: [String: NSTextField] = [:]
@@ -2407,13 +2418,16 @@ exit "${status}"
         hostControls.orientation = .horizontal
         hostControls.alignment = .centerY
         hostControls.spacing = 8
-        let hostSelector = NSPopUpButton()
+        let hostSelector = NSComboBox()
+        hostSelector.delegate = self
+        hostSelector.stringValue = settings["MOONLIGHT_HOST"]
+        hostSelector.placeholderString = uiText("No Moonlight hosts found")
         hostSelector.target = self
         hostSelector.action = #selector(hostSelectionChanged)
         hostSelector.translatesAutoresizingMaskIntoConstraints = false
         hostSelector.widthAnchor.constraint(equalToConstant: 420).isActive = true
         hostPopup = hostSelector
-        popups["MOONLIGHT_HOST"] = hostSelector
+        textFields["MOONLIGHT_HOST"] = hostSelector
         hostControls.addArrangedSubview(hostSelector)
         refreshHostsButton = NSButton(title: uiText("Refresh Hosts"), target: self, action: #selector(refreshHostsAction))
         refreshHostsButton.translatesAutoresizingMaskIntoConstraints = false
@@ -2693,7 +2707,11 @@ exit "${status}"
     func controlTextDidEndEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField,
               textFields.values.contains(where: { $0 === field }) else { return }
-        _ = saveSettings()
+        if field === hostPopup {
+            hostSelectionChanged()
+        } else {
+            _ = saveSettings()
+        }
     }
 
     private func rebuildLocalizedInterface() {
@@ -3003,29 +3021,12 @@ exit "${status}"
 
     private func rebuildHostPopup() {
         guard let popup = hostPopup else { return }
-        let selectedAddress = settings["MOONLIGHT_HOST"].trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedAddress = selectedHostAddress() ?? settings["MOONLIGHT_HOST"]
         popup.removeAllItems()
-
-        var values = hosts.map { $0.address }
-        if hosts.isEmpty {
-            let fallback = selectedAddress.isEmpty ? uiText("No Moonlight hosts found") : selectedAddress
-            popup.addItem(withTitle: fallback)
-            values = [selectedAddress]
-        } else {
-            popup.addItems(withTitles: hosts.map(\.displayTitle))
-        }
-        popupValues["MOONLIGHT_HOST"] = values
-        if let index = values.firstIndex(where: { CompanionHostRecord.normalizedAddress($0) == CompanionHostRecord.normalizedAddress(selectedAddress) }) {
-            popup.selectItem(at: index)
-        } else {
-            popup.selectItem(at: 0)
-        }
-        popup.toolTip = hosts.first(where: {
-            CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(popupValues["MOONLIGHT_HOST"]?[popup.indexOfSelectedItem] ?? "")
-        }).map { "\($0.serviceProbeDetail)\n\($0.servicePortSummary)" }
-        let selectedHost = hosts.first(where: {
-            CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(selectedAddress)
-        })
+        popup.addItems(withObjectValues: hosts.map(\.displayTitle))
+        popup.stringValue = selectedAddress
+        let selectedHost = knownHost(selectedAddress)
+        popup.toolTip = selectedHost.map { "\($0.serviceProbeDetail)\n\($0.servicePortSummary)" }
         wakeSelectedHostButton?.isEnabled = selectedHost?.isOnline == false
             && !(selectedHost?.wakeMACAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         rebuildStatusMenu()
@@ -3097,14 +3098,16 @@ exit "${status}"
     }
 
     private func selectedHostAddress() -> String? {
-        guard let popup = hostPopup,
-              let values = popupValues["MOONLIGHT_HOST"],
-              popup.indexOfSelectedItem >= 0,
-              popup.indexOfSelectedItem < values.count else {
-            return nil
-        }
-        let value = values[popup.indexOfSelectedItem].trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
+        guard let value = hostPopup?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return hosts.first { $0.displayTitle == value }?.address ?? value
+    }
+
+    private func knownHost(_ value: String) -> CompanionHostRecord? {
+        let key = CompanionHostRecord.normalizedAddress(value)
+        guard !key.isEmpty else { return nil }
+        if let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == key }) { return host }
+        let named = hosts.filter { CompanionHostRecord.normalizedAddress($0.name) == key }
+        return named.count == 1 ? named[0] : nil
     }
 
     private func updateWindowsSSHTargetLabel(_ address: String?) {
@@ -3123,6 +3126,7 @@ exit "${status}"
 
     @objc private func hostSelectionChanged() {
         let address = selectedHostAddress()
+        hostPopup?.stringValue = address ?? ""
         let current = currentMoonlightConnection()
         updateWindowsSSHTargetLabel(streamingHost(from: current) ?? address)
         detailLabel.stringValue = address ?? uiText("Waiting for Moonlight target")
@@ -3140,13 +3144,8 @@ exit "${status}"
     }
 
     private func selectHost(address: String) -> Bool {
-        guard !CompanionHostRecord.normalizedAddress(address).isEmpty,
-              let popup = hostPopup,
-              let values = popupValues["MOONLIGHT_HOST"],
-              let index = values.firstIndex(where: { CompanionHostRecord.normalizedAddress($0) == CompanionHostRecord.normalizedAddress(address) }) else {
-            return false
-        }
-        popup.selectItem(at: index)
+        guard let popup = hostPopup, let host = knownHost(address) else { return false }
+        popup.stringValue = host.address
         hostSelectionChanged()
         return true
     }
@@ -3617,6 +3616,14 @@ exit "${status}"
         for (key, button) in checks {
             next.setBool(key, button.state == .on)
         }
+        next["MOONLIGHT_HOST"] = selectedHostAddress() ?? ""
+        next["WINDOWS_SSH"] = moonlightWindowsSSH(
+            previousHost: settings["MOONLIGHT_HOST"],
+            previousSSH: settings["WINDOWS_SSH"],
+            host: next["MOONLIGHT_HOST"],
+            ssh: next["WINDOWS_SSH"]
+        )
+        textFields["WINDOWS_SSH"]?.stringValue = next["WINDOWS_SSH"]
         return next
     }
 
@@ -6906,6 +6913,36 @@ final class FileDropView: NSView {
     private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
         FileDropReader.fileURLs(from: sender)
     }
+}
+
+private func runSettingsTargetSyncSelfTest() -> Int32 {
+    let pairedHosts = MoonlightHostDiscovery.pairedHosts(in: [
+        "hosts.size": 4,
+        "hosts.1.hostname": "LAB5070",
+        "hosts.1.srvcert": Data([1]),
+        "hosts.2.hostname": "LAB3070",
+        "hosts.2.srvcert": Data(),
+        "hosts.3.hostname": "ITEMHW",
+        "hosts.3.srvcert": Data([2]),
+        "hosts.4.hostname": "ITEMHW",
+        "hosts.4.srvcert": Data([3])
+    ])
+    guard
+        pairedHosts.map(\.name).sorted() == ["ITEMHW", "LAB5070"],
+        moonlightWindowsSSH(previousHost: "LAB5070", previousSSH: "5070lab", host: "ITEMHW", ssh: "5070lab") == "ITEMHW",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "LAB5070", ssh: "5070lab") == "5070lab",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "ITEMHW", ssh: "5070lab") == "5070lab",
+        moonlightWindowsSSH(previousHost: "ITEMHW", previousSSH: "ITEMHW", host: "", ssh: "ITEMHW") == "ITEMHW"
+    else {
+        fputs("settings target sync self-test failed\n", stderr)
+        return 1
+    }
+    print("settings target sync self-test ok")
+    return 0
+}
+
+if CommandLine.arguments.contains("--self-test-settings-target-sync") {
+    exit(runSettingsTargetSyncSelfTest())
 }
 
 private func runFileDropReaderSelfTest() -> Int32 {
