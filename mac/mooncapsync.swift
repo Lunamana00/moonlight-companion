@@ -10,11 +10,13 @@ let tcpPort = UInt16(ProcessInfo.processInfo.environment["MOONLIGHT_CAPSLOCK_HAN
 let capsLockHangulEnabled = normalizeYesNo(ProcessInfo.processInfo.environment["MOONLIGHT_CAPSLOCK_HANGUL"] ?? "yes")
 let shortcutRemapEnabled = normalizeYesNo(ProcessInfo.processInfo.environment["MOONLIGHT_SHORTCUT_REMAP"] ?? "yes")
 let debounceSeconds = 0.25
+let remappedEventMarker: Int64 = 0x4D434B4559504144
 let senderQueue = DispatchQueue(label: "com.lunamana.moonlight-capslock-hangul.sender")
 let syntheticSource = CGEventSource(stateID: .hidSystemState)
 
 var lastCapsLockEvent = Date.distantPast
 var suppressedShortcutKeyUps = Set<Int64>()
+var activeRemappedShortcuts = Set<Int64>()
 
 func log(_ message: String) {
     let formatter = DateFormatter()
@@ -69,6 +71,8 @@ func sendControlShortcut(keyCode: Int64, flags: CGEventFlags) {
 
     down.flags = nextFlags
     up.flags = nextFlags
+    down.setIntegerValueField(.eventSourceUserData, value: remappedEventMarker)
+    up.setIntegerValueField(.eventSourceUserData, value: remappedEventMarker)
     down.post(tap: .cghidEventTap)
     up.post(tap: .cghidEventTap)
 
@@ -279,14 +283,23 @@ if CommandLine.arguments.contains("--toggle-game-mouse") {
 }
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
+    if event.getIntegerValueField(.eventSourceUserData) == remappedEventMarker {
+        return Unmanaged.passUnretained(event)
+    }
+
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
     if type == .keyUp, suppressedShortcutKeyUps.remove(keyCode) != nil {
+        activeRemappedShortcuts.remove(keyCode)
         return nil
     }
 
     guard isMoonlightFrontmost() else {
         return Unmanaged.passUnretained(event)
+    }
+
+    if type == .keyDown, activeRemappedShortcuts.contains(keyCode) {
+        return nil
     }
 
     if type == .flagsChanged, capsLockHangulEnabled, keyCode == capsLockKeyCode {
@@ -306,6 +319,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
     if type == .keyDown, shortcutRemapEnabled, commandToControlKeyName(keyCode) != nil {
         let flags = event.flags
         if flags.contains(.maskCommand), !flags.contains(.maskControl) {
+            activeRemappedShortcuts.insert(keyCode)
             suppressedShortcutKeyUps.insert(keyCode)
             sendControlShortcut(keyCode: keyCode, flags: flags)
             return nil

@@ -1,0 +1,38 @@
+Moonlight Companion — Windows 部署与诊断工具 1.0.2
+
+双击 Moonlight-Companion-Windows-Tool.exe，允许 UAC 后即可使用，无需右键带权运行。
+适用于保留系统自带 Windows PowerShell 5.1 / .NET Framework 的 Windows 10、11。
+无需安装额外解释器、运行时或 SDK。工具为便携版，界面本身不需要安装。
+
+首次配置
+1. 用要串流的 Windows 账户登录桌面。
+2. 打开“概览与诊断”，查看当前问题；诊断不会修改系统。
+3. 打开“部署与修复”，安装 / 修复 SSH。
+4. 如果是可信局域网，将对应网卡设为专用网络，再修复局域网 SSH 规则。
+5. 部署 / 更新辅助服务；可选择登录自动启动。已有设置会保留。
+6. 使用密钥认证时，选择或粘贴 Mac 的 SSH 公钥（.pub），验证并导入。
+   使用现有密码认证时可跳过此步。不要导入私钥或 Windows Hello PIN。
+7. 在 Mac 测试 ssh 用户名@Windows地址。成功后让 Mac Companion 使用同一连接。
+
+后续排查
+“概览与诊断”会检查 SSH、网络类型、防火墙、公钥文件权限、桌面会话、
+辅助服务进程及端口。点击具体项目查看完整原因和建议。
+“日志与控制台”可自由选择、复制实时日志，也能打开日志目录。
+可以导出诊断报告；默认隐藏常见本机标识信息，不附带原始日志或密钥。
+
+注意
+Sunshine、Moonlight 和 Mac Companion 仍需要分别安装。
+辅助服务需要 Windows 已登录桌面；不支持在无人登录状态下访问剪贴板。
+界面启动时自动请求 UAC；请使用当前 Windows 账户提升权限。
+本机诊断不能证明从 Mac 到 Windows 的路由和认证都已成功，仍需实际连接验证。
+工具不配置路由器、NAT 或公网开放规则；请勿把辅助服务端口直接映射到公网。
+EXE 当前未签名；首次 OpenSSH 安装还需要在全新 Windows 环境中验证。
+
+CLI
+支持 diagnose、deploy-agent、start-agent、restart-agent、stop-agent、
+install-ssh、repair-firewall、private-network、import-key、self-test、help。
+脚本调用建议 Start-Process -Wait -PassThru，并用 --json --output 文件名 取得结果。
+系统命令在普通终端中也会自动请求 UAC。
+
+辅助服务及日志目录：%USERPROFILE%\.moonlight-clipboard-sync
+完整说明与构建方法见同目录 README.md。

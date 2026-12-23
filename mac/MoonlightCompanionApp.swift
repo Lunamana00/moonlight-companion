@@ -5,7 +5,86 @@ import Darwin
 import Foundation
 import Security
 
+// Replacing an unchanged LaunchAgent makes macOS re-evaluate its background
+// registration. Compare property-list values, independent of XML key order.
+@discardableResult
+private func writeLoginAgentIfChanged(_ plist: [String: Any], to url: URL) throws -> Bool {
+    if let existingData = try? Data(contentsOf: url),
+       let existing = try? PropertyListSerialization.propertyList(from: existingData, options: [], format: nil),
+       let dictionary = existing as? [String: Any],
+       NSDictionary(dictionary: dictionary).isEqual(to: plist) {
+        return false
+    }
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    try data.write(to: url, options: .atomic)
+    return true
+}
+
 private var activeUILanguage = "en"
+
+// A flipped document keeps the first setting at the top as wrapping changes
+// the form's height. Width is supplied by the scroll view's clip view.
+private final class CompanionFormStackView: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
+// Keep every action reachable without squeezing button titles. Groups wrap
+// only when the translated titles no longer fit the available row width.
+private final class CompanionActionRows: NSView {
+    private let buttons: [NSButton]
+    private let spacing: CGFloat = 8
+    override var isFlipped: Bool { true }
+
+    init(_ buttons: [NSButton]) {
+        self.buttons = buttons
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        for button in buttons {
+            button.font = NSFont.systemFont(ofSize: 12)
+            button.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(button)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func frames(for width: CGFloat) -> [NSRect] {
+        var result: [NSRect] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for button in buttons {
+            let size = button.intrinsicContentSize
+            let buttonSize = NSSize(width: ceil(size.width), height: max(26, ceil(size.height)))
+            if x > 0 && x + buttonSize.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            result.append(NSRect(origin: NSPoint(x: x, y: y), size: buttonSize))
+            x += buttonSize.width + spacing
+            rowHeight = max(rowHeight, buttonSize.height)
+        }
+        return result
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let height = frames(for: bounds.width > 0 ? bounds.width : 600).map(\.maxY).max() ?? 0
+        return NSSize(width: NSView.noIntrinsicMetric, height: height)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        super.setFrameSize(newSize)
+        if widthChanged { invalidateIntrinsicContentSize(); needsLayout = true }
+    }
+
+    override func layout() {
+        super.layout()
+        for (button, frame) in zip(buttons, frames(for: bounds.width)) { button.frame = frame }
+    }
+}
 
 private func systemUILanguage() -> String {
     let language = Locale.preferredLanguages.first?.lowercased() ?? "en"
@@ -35,11 +114,19 @@ private func traditionalChinese(_ value: String) -> String {
 
 private func uiText(_ value: String) -> String {
     let translations = [
+        "Moonlight connection failed. See Live Logs for details.": "Moonlight 连接失败，请打开实时日志控制台查看详情。",
         "Ready": "就绪", "Starting": "正在启动", "Running": "运行中", "Failed": "失败", "Stopped": "已停止",
         "Language": "语言", "System language": "跟随系统", "Simplified Chinese": "简体中文",
         "Traditional Chinese": "繁體中文", "Japanese": "日本語", "Korean": "한국어", "English": "English",
         "Live Logs": "实时日志控制台",
         "Open Log Directory": "打开日志目录",
+        "Search logs": "搜索日志",
+        "All": "全部",
+        "Errors": "错误",
+        "Transfers": "文件传输",
+        "Clipboard": "剪贴板",
+        "Services": "服务",
+        "Run": "执行", "Enter command, e.g. status or start HOST": "输入命令，例如 status 或 start HOST",
         "Moonlight Running": "Moonlight 串流运行中", "Moonlight Closed": "Moonlight 已关闭",
         "Moonlight Streaming": "Moonlight 正在串流",
         "Moonlight Not Streaming": "Moonlight 未串流",
@@ -50,7 +137,7 @@ private func uiText(_ value: String) -> String {
         "Moonlight is closed; background services stopped.": "Moonlight 已关闭，后台服务已停止。",
         "Moonlight is running; starting background services.": "Moonlight 串流正在运行，正在启动后台服务。",
         "Connection": "连接", "Windows SSH": "Windows SSH 主机", "Moonlight Host": "串流主机",
-        "Internet": "外网", "Manage Hosts": "管理主机", "Internet Hosts": "外网主机",
+        "Internet": "外网", "Manage Hosts": "管理主机", "Internet Hosts": "外网主机", "Host Management": "主机管理",
         "Wake on LAN": "网络唤醒", "MAC Address": "MAC 地址", "Broadcast Address": "广播地址",
         "Wake Host": "唤醒主机", "Set MAC address in Manage Hosts to enable.": "在“管理主机”中设置 MAC 地址后即可唤醒离线主机。",
         "Wake Port": "唤醒 UDP 端口", "Wake Sent": "已发送唤醒包",
@@ -58,6 +145,21 @@ private func uiText(_ value: String) -> String {
         "SSH User": "SSH 用户名", "SSH Port": "SSH 端口", "SSH Authentication": "SSH 认证方式",
         "SSH Configuration / Agent": "SSH 配置 / ssh-agent", "SSH Identity File": "SSH 私钥文件",
         "SSH Password": "SSH 密码", "Choose SSH Identity": "选择私钥文件", "Clear Saved Password": "清除已保存密码",
+        "Managed by system SSH": "由系统 SSH 配置提供",
+        "Not used by this authentication method": "当前认证方式不使用此项",
+        "Choose a private key": "请选择 SSH 私钥文件",
+        "Enter password, then save": "输入密码后点击保存",
+        "Companion available": "Companion 可用",
+        "SSH config/agent authentication does not use a private key file.": "SSH 配置 / ssh-agent 不使用此项",
+        "Select a private key file for SSH key authentication.": "请选择 SSH 私钥文件",
+        "SSH configuration / agent authentication does not use a password field.": "SSH 配置 / ssh-agent 不使用此项",
+        "SSH configuration / agent authentication is unavailable for this host.": "当前主机没有匹配的系统 SSH 配置",
+        "System SSH configuration provides this field.": "由系统 SSH 配置提供",
+        "Checking system SSH configuration...": "正在检查系统 SSH 配置……",
+        "A matching system SSH configuration was found.": "已找到匹配的系统 SSH 配置。",
+        "SSH key authentication does not use a password field.": "SSH 密钥认证不使用此项",
+        "Enter the SSH password, then save it to Keychain.": "请输入 SSH 密码并保存到钥匙串",
+        "SSH password authentication does not use a private key file.": "SSH 密码认证不使用此项",
         "Password is stored in the macOS Keychain.": "密码保存在 macOS 钥匙串中。",
         "No SSH password saved.": "尚未保存 SSH 密码。", "SSH password saved in Keychain.": "SSH 密码已保存到钥匙串。",
         "Select an SSH private key": "选择 SSH 私钥文件", "Private key file does not exist.": "私钥文件不存在。",
@@ -83,6 +185,9 @@ private func uiText(_ value: String) -> String {
         "Host status unknown; refresh hosts first.": "主机状态未知，请先刷新主机列表。",
         "Host is online; Wake-on-LAN is disabled.": "主机在线，已禁止网络唤醒。",
         "Wake-on-LAN is only available for offline hosts.": "网络唤醒只对离线主机可用。",
+        "Select a host to enable Wake-on-LAN.": "请选择主机后才能使用网络唤醒。",
+        "Host is offline; Wake-on-LAN is available.": "主机离线，可以使用网络唤醒。",
+        "Configure a host MAC address before sending Wake-on-LAN.": "请先为主机设置 MAC 地址，才能发送网络唤醒。",
         "No offline hosts available for Wake-on-LAN": "没有可唤醒的离线主机",
         "Available for Companion services": "可启动 Companion 服务",
         "Unavailable for Companion services": "不可启动 Companion 服务",
@@ -93,7 +198,7 @@ private func uiText(_ value: String) -> String {
         "Host list refresh failed": "主机列表刷新失败",
         "Stream App": "串流桌面", "Moonlight App": "Moonlight 应用路径", "Stream": "串流设置",
         "Resolution": "分辨率", "FPS": "帧率", "Bitrate (Mbps)": "码率（Mbps）", "Display Mode": "窗口模式",
-        "Launch Display": "显示器", "Video Codec": "视频编码", "HDR": "HDR", "System Keys": "系统按键",
+        "Launch Display": "显示器", "Video Codec": "视频编码", "HDR": "HDR", "Play audio on host": "在目标主机本地播放声音", "System Keys": "系统按键",
         "windowed": "窗口", "fullscreen": "全屏", "borderless": "无边框", "always": "始终捕获",
         "never": "从不捕获", "Default Display": "默认显示器",
         "Controls": "控制与快捷键", "Absolute mouse": "使用绝对鼠标定位",
@@ -184,23 +289,30 @@ private func uiText(_ value: String) -> String {
 
     if activeUILanguage == "ja" || activeUILanguage == "ko" {
         let localized: [String: String] = activeUILanguage == "ja" ? [
+            "Moonlight connection failed. See Live Logs for details.": "Moonlight に接続できません。リアルタイムログを確認してください。",
             "Ready": "準備完了", "Starting": "起動中", "Running": "実行中", "Failed": "失敗", "Stopped": "停止",
             "Connection": "接続", "Windows SSH": "Windows SSH ホスト", "Moonlight Host": "ストリーミングホスト",
-            "Internet Hosts": "インターネットホスト", "Host Name": "ホスト名", "Stream Address": "ストリームアドレス",
+            "Internet Hosts": "インターネットホスト", "Host Management": "ホスト管理", "Host Name": "ホスト名", "Stream Address": "ストリームアドレス",
             "SSH Address": "SSH アドレス", "SSH User": "SSH ユーザー名", "SSH Port": "SSH ポート",
             "SSH Authentication": "SSH 認証方式", "SSH Configuration / Agent": "SSH 設定 / ssh-agent",
             "SSH Identity File": "SSH 秘密鍵ファイル", "SSH Password": "SSH パスワード",
+            "Managed by system SSH": "システム SSH 設定を使用", "Not used by this authentication method": "この認証方式では使用しません",
+            "Choose a private key": "SSH 秘密鍵を選択", "Enter password, then save": "パスワードを入力して保存", "Companion available": "Companion 利用可",
+            "SSH config/agent authentication does not use a private key file.": "SSH 設定 / ssh-agent では使用しません", "Select a private key file for SSH key authentication.": "SSH 秘密鍵を選択", "SSH key authentication does not use a password field.": "SSH 鍵認証では使用しません", "Enter the SSH password, then save it to Keychain.": "SSH パスワードを入力して保存", "SSH password authentication does not use a private key file.": "SSH パスワード認証では使用しません",
+            "SSH configuration / agent authentication does not use a password field.": "SSH 設定 / ssh-agent では使用しません",
+            "SSH configuration / agent authentication is unavailable for this host.": "一致するシステム SSH 設定がありません", "System SSH configuration provides this field.": "システム SSH 設定から提供", "Checking system SSH configuration...": "システム SSH 設定を確認中…", "A matching system SSH configuration was found.": "一致するシステム SSH 設定が見つかりました",
             "Choose SSH Identity": "秘密鍵を選択", "Clear Saved Password": "保存したパスワードを削除",
             "No SSH password saved.": "SSH パスワードは保存されていません。",
             "SSH password saved in Keychain.": "SSH パスワードをキーチェーンに保存しました。",
             "Moonlight Ports": "Moonlight / Sunshine ポート", "Caps Lock Port": "Caps Lock サービスポート",
-            "Clipboard Mac to Windows Port": "Mac から Windows へのクリップボードポート",
-            "Clipboard Windows to Mac Port": "Windows から Mac へのクリップボードポート",
+            "Clipboard Mac to Windows Port": "クリップボード: Mac → Windows",
+            "Clipboard Windows to Mac Port": "クリップボード: Windows → Mac",
+            "MAC Address": "MAC アドレス", "Broadcast Address": "ブロードキャストアドレス", "Wake Port": "Wake-on-LAN ポート",
             "Internet host": "インターネットホスト", "Add": "追加", "Edit": "編集", "Delete": "削除",
             "Save Host": "ホストを保存", "Close": "閉じる", "Connect to last host": "前回のホストに接続", "Last": "前回", "LAN": "ローカルネットワーク", "Companion unavailable": "Companion 利用不可",
             "Refresh Hosts": "ホストを更新", "Stream": "ストリーム設定", "Resolution": "解像度",
             "FPS": "フレームレート", "Bitrate (Mbps)": "ビットレート（Mbps）", "Display Mode": "表示モード",
-            "Launch Display": "ディスプレイ", "Video Codec": "ビデオコーデック", "HDR": "HDR",
+            "Launch Display": "ディスプレイ", "Video Codec": "ビデオコーデック", "HDR": "HDR", "Play audio on host": "接続先の PC でも音声を再生",
             "Controls": "操作設定", "Automatically use game mouse mode in fullscreen": "全画面時にゲーム用マウスモードへ自動切替",
             "Transfer": "ファイル転送", "Start Moonlight": "Moonlight を起動",
             "Stop Moonlight": "Moonlight を終了", "Save": "保存", "Stop Services": "サービスを停止",
@@ -208,28 +320,63 @@ private func uiText(_ value: String) -> String {
             "Show Companion": "Companion を表示", "Check Services": "サービスを確認",
             "Start Companion at login": "ログイン時に Companion を起動", "Start Companion hidden": "起動時にウィンドウを隠す",
             "Show Dock icon": "Dock アイコンを表示", "Show menu bar icon": "メニューバーアイコンを表示",
+            "Manage Hosts": "ホスト管理", "Internet": "インターネット",
+            "Moonlight Not Streaming": "Moonlight は配信停止中", "Moonlight Streaming": "Moonlight 配信中",
+            "Moonlight is not streaming.": "現在ストリーミングしていません。", "Moonlight is open but not streaming.": "Moonlight は起動中ですが、配信していません。",
+            "Current target": "接続先", "Waiting for Moonlight target": "接続先を待機中",
+            "Stream App": "配信アプリ", "Moonlight App": "Moonlight アプリ", "System Keys": "システムキー",
+            "windowed": "ウィンドウ", "fullscreen": "全画面", "borderless": "ボーダーレス", "always": "常に取得", "never": "取得しない", "Default Display": "既定のディスプレイ",
+            "Absolute mouse": "絶対マウス座標を使用", "Quit existing Moonlight before launch": "接続前に既存の Moonlight 配信を終了",
+            "Show Companion window on launch": "起動時に Companion ウィンドウを表示",
+            "Bring Companion window forward on launch": "起動時に Companion を最前面に表示", "Bring Moonlight forward after launch": "接続後に Moonlight を最前面に表示",
+            "Caps Lock toggles Windows Han/Eng": "Caps Lock で Windows の入力言語を切替",
+            "Map Command shortcuts to Windows Control shortcuts": "Command ショートカットを Windows の Control に割り当て",
+            "Use TCP clipboard channels": "TCP でクリップボードを同期", "Helper Timeout": "ヘルパーのタイムアウト（秒）", "TCP I/O Timeout": "TCP 入出力タイムアウト（ミリ秒）",
+            "Mac Receive Dir": "Mac の受信フォルダ", "Windows Receive Dir": "Windows の受信フォルダ",
+            "Use Moonlight window as file drop target": "Moonlight にファイルをドロップして送信",
+            "Send oversized drops directly to Windows receive folder": "大容量ファイルを Windows の受信フォルダに直接送信",
+            "Paste after Moonlight window or strip drops": "Moonlight へのドロップ後に自動貼り付け", "Bring Moonlight forward before auto-paste": "自動貼り付け前に Moonlight を最前面に表示",
+            "Paste after Companion fallback drops": "Companion へのドロップ後に自動貼り付け", "Notify on file transfers": "ファイル転送完了時に通知",
+            "Reveal received Mac files in Finder": "受信ファイルを Finder で表示", "Reveal sent Windows files in Explorer": "送信ファイルをエクスプローラーで表示",
+            "Companion Drop": "ファイルをドロップ", "Drop files or folders": "ファイルやフォルダをドロップ", "Sends to Windows clipboard and receive folder": "Windows のクリップボードと受信フォルダに送信",
+            "Drop Actions": "転送操作", "Mac Folders": "Mac のファイル", "Windows Folders": "Windows のファイル",
+            "Show Moonlight Drop Overlay": "ドロップ領域を表示", "Hide Moonlight Drop Overlay": "ドロップ領域を隠す", "Show Moonlight Drop Strip": "ドロップバーを表示", "Hide Moonlight Drop Strip": "ドロップバーを隠す",
+            "Test File Transfer": "転送をテスト", "Open Mac Folder": "Mac 受信フォルダを開く", "Reveal Last Mac Receive": "前回の受信を Finder で表示", "Copy Last Mac Receive": "前回の Mac 受信をコピー",
+            "Open Windows Folder": "Windows 受信フォルダを開く", "Reveal Last Windows Receive": "前回の Windows 受信を表示", "Copy Last Windows Receive": "前回の Windows 受信をコピー",
+            "Cancel": "キャンセル", "Saved": "保存済み", "Wake on LAN": "Wake-on-LAN",
+            "Available for Companion services": "Companion サービス利用可", "Unavailable for Companion services": "Companion サービス利用不可", "Service check pending": "サービスを確認中", "Moonlight apps unavailable": "配信アプリ一覧を取得できません",
+            "Moonlight protocol ports are fixed and shown for forwarding reference only.": "Moonlight のポートは固定です。ルーターの転送設定用に表示しています。",
+            "Moonlight ports must also be forwarded on the router to Sunshine. The Moonlight client uses its own protocol ports; Companion stores this list as a per-host forwarding reference.": "インターネット接続では、ルーターから Sunshine へのポート転送も必要です。Moonlight のポートは固定されており、この一覧はホストごとの転送設定の参考として保存されます。",
+            "Search logs": "ログを検索", "All": "すべて", "Errors": "エラー", "Transfers": "ファイル転送", "Clipboard": "クリップボード", "Services": "サービス", "Run": "実行", "Enter command, e.g. status or start HOST": "コマンドを入力（例: status / start HOST）",
             "Language": "言語", "System language": "システム設定に従う", "Simplified Chinese": "简体中文",
             "Traditional Chinese": "繁體中文", "Japanese": "日本語", "Korean": "한국어", "English": "English",
             "Live Logs": "リアルタイムログ", "Open Log Directory": "ログフォルダを開く"
-            , "Offline": "オフライン", "Host status pending": "ホスト状態を確認中", "Wake Host": "ホストを起動", "Set MAC address in Manage Hosts to enable.": "「ホスト管理」で MAC アドレスを設定すると、オフライン時に起動できます。", "No offline hosts available for Wake-on-LAN": "Wake-on-LAN 対応のオフラインホストなし"
+            , "Offline": "オフライン", "Host status pending": "ホスト状態を確認中", "Wake Host": "ホストを起動", "Set MAC address in Manage Hosts to enable.": "「ホスト管理」で MAC アドレスを設定すると、オフライン時に起動できます。", "Select a host to enable Wake-on-LAN.": "ホストを選択すると Wake-on-LAN を使用できます。", "Host is offline; Wake-on-LAN is available.": "ホストはオフラインです。Wake-on-LAN を使用できます。", "Configure a host MAC address before sending Wake-on-LAN.": "Wake-on-LAN を送信する前にホストの MAC アドレスを設定してください。", "Host is online; Wake-on-LAN is disabled.": "ホストはオンラインのため、Wake-on-LAN は無効です。", "Host status unknown; refresh hosts first.": "ホスト状態が不明です。先にホストを更新してください。", "No offline hosts available for Wake-on-LAN": "Wake-on-LAN 対応のオフラインホストなし"
         ] : [
+            "Moonlight connection failed. See Live Logs for details.": "Moonlight 연결에 실패했습니다. 실시간 로그를 확인하세요.",
             "Ready": "준비됨", "Starting": "시작 중", "Running": "실행 중", "Failed": "실패", "Stopped": "중지됨",
             "Connection": "연결", "Windows SSH": "Windows SSH 호스트", "Moonlight Host": "스트리밍 호스트",
-            "Internet Hosts": "인터넷 호스트", "Host Name": "호스트 이름", "Stream Address": "스트림 주소",
+            "Internet Hosts": "인터넷 호스트", "Host Management": "호스트 관리", "Host Name": "호스트 이름", "Stream Address": "스트림 주소",
             "SSH Address": "SSH 주소", "SSH User": "SSH 사용자", "SSH Port": "SSH 포트",
             "SSH Authentication": "SSH 인증 방식", "SSH Configuration / Agent": "SSH 설정 / ssh-agent",
             "SSH Identity File": "SSH 개인 키 파일", "SSH Password": "SSH 비밀번호",
+            "Managed by system SSH": "시스템 SSH 설정 사용", "Not used by this authentication method": "이 인증 방식에서는 사용하지 않음",
+            "Choose a private key": "SSH 개인 키 선택", "Enter password, then save": "비밀번호 입력 후 저장", "Companion available": "Companion 사용 가능",
+            "SSH config/agent authentication does not use a private key file.": "SSH 설정 / ssh-agent에서는 사용하지 않습니다", "Select a private key file for SSH key authentication.": "SSH 개인 키 선택", "SSH key authentication does not use a password field.": "SSH 키 인증에서는 사용하지 않습니다", "Enter the SSH password, then save it to Keychain.": "SSH 비밀번호 입력 후 저장", "SSH password authentication does not use a private key file.": "SSH 비밀번호 인증에서는 사용하지 않습니다",
+            "SSH configuration / agent authentication does not use a password field.": "SSH 설정 / ssh-agent에서는 사용하지 않습니다",
+            "SSH configuration / agent authentication is unavailable for this host.": "일치하는 시스템 SSH 설정이 없습니다", "System SSH configuration provides this field.": "시스템 SSH 설정에서 제공", "Checking system SSH configuration...": "시스템 SSH 설정 확인 중…", "A matching system SSH configuration was found.": "일치하는 시스템 SSH 설정을 찾았습니다",
             "Choose SSH Identity": "개인 키 선택", "Clear Saved Password": "저장된 비밀번호 지우기",
             "No SSH password saved.": "저장된 SSH 비밀번호가 없습니다.",
             "SSH password saved in Keychain.": "SSH 비밀번호를 키체인에 저장했습니다.",
             "Moonlight Ports": "Moonlight / Sunshine 포트", "Caps Lock Port": "Caps Lock 서비스 포트",
-            "Clipboard Mac to Windows Port": "Mac에서 Windows로 클립보드 포트",
-            "Clipboard Windows to Mac Port": "Windows에서 Mac으로 클립보드 포트",
+            "Clipboard Mac to Windows Port": "클립보드: Mac → Windows",
+            "Clipboard Windows to Mac Port": "클립보드: Windows → Mac",
+            "MAC Address": "MAC 주소", "Broadcast Address": "브로드캐스트 주소", "Wake Port": "Wake-on-LAN 포트",
             "Internet host": "인터넷 호스트", "Add": "추가", "Edit": "편집", "Delete": "삭제",
             "Save Host": "호스트 저장", "Close": "닫기", "Connect to last host": "마지막 호스트 연결", "Last": "최근", "LAN": "로컬 네트워크", "Companion unavailable": "Companion 서비스 사용 불가",
             "Refresh Hosts": "호스트 새로 고침", "Stream": "스트리밍 설정", "Resolution": "해상도",
             "FPS": "프레임 속도", "Bitrate (Mbps)": "비트레이트 (Mbps)", "Display Mode": "화면 모드",
-            "Launch Display": "디스플레이", "Video Codec": "비디오 코덱", "HDR": "HDR",
+            "Launch Display": "디스플레이", "Video Codec": "비디오 코덱", "HDR": "HDR", "Play audio on host": "호스트에서도 오디오 재생",
             "Controls": "조작 설정", "Automatically use game mouse mode in fullscreen": "전체 화면에서 게임 마우스 모드 자동 사용",
             "Transfer": "파일 전송", "Start Moonlight": "Moonlight 시작",
             "Stop Moonlight": "Moonlight 종료", "Save": "저장", "Stop Services": "서비스 중지",
@@ -237,10 +384,38 @@ private func uiText(_ value: String) -> String {
             "Show Companion": "Companion 표시", "Check Services": "서비스 확인",
             "Start Companion at login": "로그인 시 Companion 시작", "Start Companion hidden": "시작할 때 창 숨기기",
             "Show Dock icon": "Dock 아이콘 표시", "Show menu bar icon": "메뉴 막대 아이콘 표시",
+            "Manage Hosts": "호스트 관리", "Internet": "인터넷",
+            "Moonlight Not Streaming": "Moonlight 스트리밍 중 아님", "Moonlight Streaming": "Moonlight 스트리밍 중",
+            "Moonlight is not streaming.": "현재 스트리밍하지 않습니다.", "Moonlight is open but not streaming.": "Moonlight가 실행 중이지만 스트리밍하지 않습니다.",
+            "Current target": "현재 대상", "Waiting for Moonlight target": "대상 호스트 대기 중",
+            "Stream App": "스트리밍 앱", "Moonlight App": "Moonlight 앱", "System Keys": "시스템 키",
+            "windowed": "창 모드", "fullscreen": "전체 화면", "borderless": "테두리 없음", "always": "항상 캡처", "never": "캡처 안 함", "Default Display": "기본 디스플레이",
+            "Absolute mouse": "절대 마우스 좌표 사용", "Quit existing Moonlight before launch": "연결 전에 기존 Moonlight 스트리밍 종료",
+            "Show Companion window on launch": "시작할 때 Companion 창 표시",
+            "Bring Companion window forward on launch": "시작할 때 Companion 창을 앞으로 가져오기", "Bring Moonlight forward after launch": "연결 후 Moonlight 창을 앞으로 가져오기",
+            "Caps Lock toggles Windows Han/Eng": "Caps Lock으로 Windows 한/영 전환",
+            "Map Command shortcuts to Windows Control shortcuts": "Command 단축키를 Windows Control 단축키로 매핑",
+            "Use TCP clipboard channels": "TCP 클립보드 동기화 사용", "Helper Timeout": "도우미 제한 시간 (초)", "TCP I/O Timeout": "TCP 입출력 제한 시간 (밀리초)",
+            "Mac Receive Dir": "Mac 수신 폴더", "Windows Receive Dir": "Windows 수신 폴더",
+            "Use Moonlight window as file drop target": "Moonlight 창에 파일을 끌어다 놓아 전송",
+            "Send oversized drops directly to Windows receive folder": "큰 파일을 Windows 수신 폴더로 직접 전송",
+            "Paste after Moonlight window or strip drops": "Moonlight에 파일을 놓은 후 자동 붙여넣기", "Bring Moonlight forward before auto-paste": "자동 붙여넣기 전에 Moonlight 창을 앞으로 가져오기",
+            "Paste after Companion fallback drops": "Companion에 파일을 놓은 후 자동 붙여넣기", "Notify on file transfers": "파일 전송 완료 시 알림",
+            "Reveal received Mac files in Finder": "수신한 파일을 Finder에 표시", "Reveal sent Windows files in Explorer": "전송한 파일을 Windows 탐색기에 표시",
+            "Companion Drop": "파일 놓기", "Drop files or folders": "파일이나 폴더를 끌어다 놓으세요", "Sends to Windows clipboard and receive folder": "Windows 클립보드와 수신 폴더로 전송",
+            "Drop Actions": "전송 작업", "Mac Folders": "Mac 파일", "Windows Folders": "Windows 파일",
+            "Show Moonlight Drop Overlay": "파일 놓기 영역 표시", "Hide Moonlight Drop Overlay": "파일 놓기 영역 숨기기", "Show Moonlight Drop Strip": "파일 놓기 막대 표시", "Hide Moonlight Drop Strip": "파일 놓기 막대 숨기기",
+            "Test File Transfer": "파일 전송 테스트", "Open Mac Folder": "Mac 수신 폴더 열기", "Reveal Last Mac Receive": "최근 Mac 수신 파일 표시", "Copy Last Mac Receive": "최근 Mac 수신 파일 복사",
+            "Open Windows Folder": "Windows 수신 폴더 열기", "Reveal Last Windows Receive": "최근 Windows 수신 파일 표시", "Copy Last Windows Receive": "최근 Windows 수신 파일 복사",
+            "Cancel": "취소", "Saved": "저장됨", "Wake on LAN": "Wake-on-LAN",
+            "Available for Companion services": "Companion 서비스 사용 가능", "Unavailable for Companion services": "Companion 서비스 사용 불가", "Service check pending": "서비스 확인 중", "Moonlight apps unavailable": "스트리밍 앱 목록을 가져올 수 없음",
+            "Moonlight protocol ports are fixed and shown for forwarding reference only.": "Moonlight 포트는 고정되어 있으며 라우터 포트 전달 설정용으로 표시됩니다.",
+            "Moonlight ports must also be forwarded on the router to Sunshine. The Moonlight client uses its own protocol ports; Companion stores this list as a per-host forwarding reference.": "인터넷 연결 시 라우터에서 Sunshine으로 포트를 전달해야 합니다. Moonlight 포트는 고정되어 있으며, 이 목록은 호스트별 포트 전달 설정을 위한 참고용으로 저장됩니다.",
+            "Search logs": "로그 검색", "All": "전체", "Errors": "오류", "Transfers": "파일 전송", "Clipboard": "클립보드", "Services": "서비스", "Run": "실행", "Enter command, e.g. status or start HOST": "명령 입력 (예: status 또는 start HOST)",
             "Language": "언어", "System language": "시스템 언어 사용", "Simplified Chinese": "简体中文",
             "Traditional Chinese": "繁體中文", "Japanese": "日本語", "Korean": "한국어", "English": "English",
             "Live Logs": "실시간 로그", "Open Log Directory": "로그 폴더 열기"
-            , "Offline": "오프라인", "Host status pending": "호스트 상태 확인 중", "Wake Host": "호스트 깨우기", "Set MAC address in Manage Hosts to enable.": "호스트 관리에서 MAC 주소를 설정하면 오프라인 호스트를 깨울 수 있습니다.", "No offline hosts available for Wake-on-LAN": "Wake-on-LAN을 사용할 오프라인 호스트 없음"
+            , "Offline": "오프라인", "Host status pending": "호스트 상태 확인 중", "Wake Host": "호스트 깨우기", "Set MAC address in Manage Hosts to enable.": "호스트 관리에서 MAC 주소를 설정하면 오프라인 호스트를 깨울 수 있습니다.", "Select a host to enable Wake-on-LAN.": "호스트를 선택해야 Wake-on-LAN을 사용할 수 있습니다.", "Host is offline; Wake-on-LAN is available.": "호스트가 오프라인이므로 Wake-on-LAN을 사용할 수 있습니다.", "Configure a host MAC address before sending Wake-on-LAN.": "Wake-on-LAN을 보내기 전에 호스트 MAC 주소를 설정하세요.", "Host is online; Wake-on-LAN is disabled.": "호스트가 온라인이므로 Wake-on-LAN이 비활성화되었습니다.", "Host status unknown; refresh hosts first.": "호스트 상태를 알 수 없습니다. 먼저 호스트를 새로 고침하세요.", "No offline hosts available for Wake-on-LAN": "Wake-on-LAN을 사용할 오프라인 호스트 없음"
         ]
         if let translation = localized[value] { return translation }
     }
@@ -613,6 +788,7 @@ struct CompanionSettings {
         "MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS",
         "MOONLIGHT_VIDEO_CODEC",
         "MOONLIGHT_HDR",
+        "MOONLIGHT_AUDIO_ON_HOST",
         "MOONLIGHT_CAPTURE_SYSTEM_KEYS",
         "MOONLIGHT_ABSOLUTE_MOUSE",
         "MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN",
@@ -1180,10 +1356,31 @@ private func companionHostEnvironment(
     let sshAddress = host.sshAddress.trimmingCharacters(in: .whitespacesAndNewlines)
     let sshUser = host.sshUser.trimmingCharacters(in: .whitespacesAndNewlines)
     let sshHost = sshAddress.isEmpty ? host.address : sshAddress
-    environment["WINDOWS_SSH_HOST_OVERRIDE"] = sshHost
-    environment["WINDOWS_SSH_FALLBACK_TARGET"] = sshUser.isEmpty ? sshHost : "\(sshUser)@\(sshHost)"
-    environment["WINDOWS_SSH_USER"] = sshUser
-    environment["WINDOWS_SSH_AUTH_METHOD"] = host.sshAuthMethod.isEmpty ? "config" : host.sshAuthMethod
+    let authenticationMethod = host.sshAuthMethod.isEmpty ? "config" : host.sshAuthMethod
+    let sshConfigurationTargets = [sshAddress, settings["WINDOWS_SSH"], host.address]
+    let matchingSystemTarget = authenticationMethod == "config"
+        ? SystemSSHConfiguration.matchingTarget(in: sshConfigurationTargets)
+        : nil
+
+    if authenticationMethod == "config" {
+        // A matching Host block owns HostName, User, Port, and identity
+        // selection. Use the matched alias as the SSH target and clear every
+        // per-host override so stale editor values cannot bypass that block.
+        environment["WINDOWS_SSH_AUTH_METHOD"] = matchingSystemTarget == nil ? "unavailable" : "config"
+        environment["WINDOWS_SSH_CONFIG_TARGET"] = matchingSystemTarget ?? ""
+        environment["WINDOWS_SSH"] = matchingSystemTarget ?? ""
+        environment["WINDOWS_SSH_FALLBACK_TARGET"] = matchingSystemTarget ?? ""
+        environment["WINDOWS_SSH_HOST_OVERRIDE"] = ""
+        environment["WINDOWS_SSH_USER"] = ""
+        environment["WINDOWS_SSH_PORT"] = ""
+        environment["WINDOWS_SSH_IDENTITY_FILE"] = ""
+    } else {
+        environment["WINDOWS_SSH_CONFIG_TARGET"] = ""
+        environment["WINDOWS_SSH_AUTH_METHOD"] = authenticationMethod
+        environment["WINDOWS_SSH_HOST_OVERRIDE"] = sshHost
+        environment["WINDOWS_SSH_FALLBACK_TARGET"] = sshUser.isEmpty ? sshHost : "\(sshUser)@\(sshHost)"
+        environment["WINDOWS_SSH_USER"] = sshUser
+    }
     environment["WINDOWS_SSH_KEYCHAIN_SERVICE"] = SSHCredentialStore.service
     environment["WINDOWS_SSH_KEYCHAIN_ACCOUNT"] = host.sshKeychainAccount
     if host.sshAuthMethod == "password" {
@@ -1193,7 +1390,8 @@ private func companionHostEnvironment(
         environment["SSH_ASKPASS_REQUIRE"] = "force"
         if environment["DISPLAY"] == nil { environment["DISPLAY"] = ":0" }
     }
-    if !host.sshPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if authenticationMethod != "config",
+       !host.sshPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         environment["WINDOWS_SSH_PORT"] = host.sshPort
     }
     if host.sshAuthMethod == "key" && !host.sshIdentityFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1279,6 +1477,8 @@ private enum MoonlightHostDiscovery {
             }
             let name = string("hostname")
             let uuid = string("uuid")
+            let rawMAC = values["hosts.\(index).mac"]
+            let wakeMACAddress = Self.formatMAC(rawMAC)
             let address = [string("localaddress"), string("address"), name]
                 .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
             guard !address.isEmpty else { continue }
@@ -1288,12 +1488,44 @@ private enum MoonlightHostDiscovery {
                 address: address,
                 applications: [],
                 appProbeSucceeded: false,
+                wakeMACAddress: wakeMACAddress ?? "",
                 serviceProbeSucceeded: nil,
                 serviceProbeDetail: "",
                 updatedAt: Date()
             ))
         }
         return deduplicate(hosts)
+    }
+
+    static func detectedHostName(for address: String) -> String? {
+        let target = CompanionHostRecord.normalizedAddress(address)
+        guard !target.isEmpty else { return nil }
+        for host in pairedHosts() + loadSavedHosts() {
+            let hostAddress = CompanionHostRecord.normalizedAddress(host.address)
+            let hostName = host.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard hostAddress == target || CompanionHostRecord.normalizedAddress(hostName) == target else { continue }
+            guard !hostName.isEmpty else { continue }
+            if CompanionHostRecord.normalizedAddress(hostName) == hostAddress { continue }
+            return hostName
+        }
+        return nil
+    }
+
+    private static func formatMAC(_ value: Any?) -> String? {
+        if let data = value as? Data, data.count == 6 {
+            return data.map { String(format: "%02X", $0) }.joined(separator: ":")
+        }
+        if let bytes = value as? [UInt8], bytes.count == 6 {
+            return bytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+        }
+        guard let string = value as? String else { return nil }
+        let hex = string.filter(\.isHexDigit)
+        guard hex.count == 12 else { return nil }
+        return stride(from: 0, to: 12, by: 2).map { offset in
+            let start = hex.index(hex.startIndex, offsetBy: offset)
+            let end = hex.index(start, offsetBy: 2)
+            return String(hex[start..<end]).uppercased()
+        }.joined(separator: ":")
     }
 
     static func probe(host: CompanionHostRecord, appPath: String, launcherPath: String, configPath: String, settings: CompanionSettings) -> CompanionHostRecord {
@@ -1305,8 +1537,12 @@ private enum MoonlightHostDiscovery {
         result.applications = appProbe.applications
         result.serviceProbeSucceeded = nil
         result.serviceProbeDetail = appProbe.detail
-        if !host.isInternetHost, isPrivateIPv4(host.address), let macAddress = neighborMAC(for: host.address) {
-            result.wakeMACAddress = macAddress
+        if !host.isInternetHost {
+            // A transiently missing ARP entry must never erase a MAC already
+            // learned from an earlier successful online probe.
+            if let macAddress = discoverNeighborMAC(for: host.address) {
+                result.wakeMACAddress = macAddress
+            }
         }
         guard appProbe.succeeded else { return result }
 
@@ -1331,6 +1567,46 @@ private enum MoonlightHostDiscovery {
             || (value & 0xFFFF_0000) == 0xA9FE_0000
     }
 
+    private static func discoverNeighborMAC(for host: String) -> String? {
+        let addresses = ipv4Addresses(for: host).filter(isPrivateIPv4)
+        for attempt in 0..<4 {
+            for address in addresses {
+                if let mac = neighborMAC(for: address) { return mac }
+            }
+            if attempt < 3 { usleep(250_000) }
+        }
+        return nil
+    }
+
+    private static func ipv4Addresses(for host: String) -> [String] {
+        if isPrivateIPv4(host) { return [host] }
+        var hints = addrinfo(
+            ai_flags: AI_ADDRCONFIG,
+            ai_family: AF_INET,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else { return [] }
+        defer { freeaddrinfo(first) }
+        var addresses: [String] = []
+        for item in sequence(first: first, next: { $0.pointee.ai_next }) {
+            guard let address = item.pointee.ai_addr,
+                  address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            let socketAddress = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee
+            var ipv4 = socketAddress.sin_addr
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &ipv4, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let value = String(cString: buffer)
+            if !addresses.contains(value) { addresses.append(value) }
+        }
+        return addresses
+    }
+
     private static func neighborMAC(for address: String) -> String? {
         let task = Process()
         let output = Pipe()
@@ -1353,6 +1629,14 @@ private enum MoonlightHostDiscovery {
     }
 
     private static func runMoonlightList(_ address: String, appPath: String) -> (succeeded: Bool, applications: [String], detail: String) {
+        // Moonlight's log filenames have one-second precision. A list probe
+        // launched in the stream process's first second can truncate its log.
+        for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier == "com.moonlight-stream.Moonlight" {
+            if let launch = app.launchDate {
+                let delay = 1.1 - Date().timeIntervalSince(launch)
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            }
+        }
         let executable = moonlightExecutable(appPath: appPath)
         let task = Process()
         let stdout = Pipe()
@@ -1437,6 +1721,11 @@ private enum MoonlightHostDiscovery {
             if !host.name.isEmpty { updated.name = host.name }
             if !host.uuid.isEmpty { updated.uuid = host.uuid }
             if !host.address.isEmpty { updated.address = host.address }
+            if !host.wakeMACAddress.isEmpty { updated.wakeMACAddress = host.wakeMACAddress }
+            if host.wakeBroadcastAddress != "255.255.255.255" {
+                updated.wakeBroadcastAddress = host.wakeBroadcastAddress
+            }
+            if host.wakePort != 9 { updated.wakePort = host.wakePort }
             hosts[index] = updated
         } else {
             hosts.append(host)
@@ -1449,6 +1738,129 @@ private enum MoonlightHostDiscovery {
             merge(host, into: &result)
         }
         return result.sorted { $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending }
+    }
+}
+
+private enum SystemSSHConfiguration {
+    static func matchingTarget(in targets: [String]) -> String? {
+        var seen = Set<String>()
+        for rawTarget in targets {
+            let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = trimmed.split(separator: "@").last.map(String.init) ?? trimmed
+            let normalized = CompanionHostRecord.normalizedAddress(target)
+            guard !target.isEmpty, seen.insert(normalized).inserted else { continue }
+            if hasMatchingHostBlock(for: target) { return target }
+        }
+        return nil
+    }
+
+    private static func hasMatchingHostBlock(for target: String) -> Bool {
+        let task = Process()
+        let stderr = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.arguments = ["-G", "-vvv", "-o", "CanonicalizeHostname=no", "--", target]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = stderr
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
+            return false
+        }
+        let diagnostics = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard task.terminationStatus == 0 else { return false }
+        return diagnostics
+            .split(whereSeparator: \.isNewline)
+            .contains { applyingOptionsLineHasSpecificMatch(String($0), target: target) }
+    }
+
+    private static func applyingOptionsLineHasSpecificMatch(
+        _ line: String,
+        target: String,
+        configurationRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+    ) -> Bool {
+        guard let marker = line.range(of: " line "),
+              line[marker.upperBound...].contains(": Applying options for "),
+              let separator = line[marker.upperBound...].firstIndex(of: ":"),
+              let lineNumber = Int(line[marker.upperBound..<separator]) else { return false }
+
+        let configPath = String(line[..<marker.lowerBound]).replacingOccurrences(of: "debug1: ", with: "")
+        let rootPath = configurationRoot.standardizedFileURL.path
+        guard configPath == rootPath || configPath.hasPrefix(rootPath + "/") else { return false }
+        guard let contents = try? String(contentsOfFile: configPath, encoding: .utf8) else { return false }
+        let lines = contents.components(separatedBy: .newlines)
+        guard lines.indices.contains(lineNumber - 1) else { return false }
+        let configLine = lines[lineNumber - 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        let directiveParts = configLine.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard directiveParts.first?.caseInsensitiveCompare("Host") == .orderedSame else { return false }
+        let patterns = directiveParts.dropFirst().prefix { !$0.hasPrefix("#") }
+        let host = target.split(separator: "@").last.map(String.init) ?? target
+        let positives = patterns.filter { !$0.hasPrefix("!") }
+        guard positives.contains(where: { $0 != "*" && wildcard($0, matches: host) }) else { return false }
+        return !patterns.contains(where: { $0.hasPrefix("!") && wildcard(String($0.dropFirst()), matches: host) })
+    }
+
+    static func selfTest() -> Int32 {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent("MoonlightCompanionSSHProbe-\(UUID().uuidString)", isDirectory: true)
+        let config = directory.appendingPathComponent("config")
+        let unrelatedConfig = fileManager.temporaryDirectory.appendingPathComponent("MoonlightCompanionSSHProbe-\(UUID().uuidString)")
+        defer {
+            try? fileManager.removeItem(at: directory)
+            try? fileManager.removeItem(at: unrelatedConfig)
+        }
+
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let contents = [
+                "Host mibook 192.168.100.100",
+                "Host *.example.com !blocked.example.com",
+                "Host *"
+            ].joined(separator: "\n")
+            try contents.write(to: config, atomically: true, encoding: .utf8)
+            try contents.write(to: unrelatedConfig, atomically: true, encoding: .utf8)
+
+            func applies(_ path: URL, line: Int, target: String, root: URL) -> Bool {
+                applyingOptionsLineHasSpecificMatch(
+                    "debug1: \(path.path) line \(line): Applying options for \(target)",
+                    target: target,
+                    configurationRoot: root
+                )
+            }
+            func expect(_ condition: Bool, _ message: String) throws {
+                if !condition {
+                    throw NSError(domain: "SystemSSHConfigurationSelfTest", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: message
+                    ])
+                }
+            }
+
+            try expect(applies(config, line: 1, target: "192.168.100.100", root: directory), "alias/address Host rule did not match")
+            try expect(applies(config, line: 2, target: "work.example.com", root: directory), "wildcard Host rule did not match")
+            try expect(!applies(config, line: 2, target: "blocked.example.com", root: directory), "negated Host pattern was accepted")
+            try expect(!applies(config, line: 3, target: "unconfigured-host", root: directory), "global Host * rule was accepted")
+            try expect(!applies(unrelatedConfig, line: 1, target: "mibook", root: directory), "SSH config outside ~/.ssh was accepted")
+            print("system-ssh-configuration self-test ok")
+            return 0
+        } catch {
+            fputs("system-ssh-configuration self-test failed: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    private static func wildcard(_ pattern: String, matches value: String) -> Bool {
+        var expression = "^"
+        for character in pattern {
+            switch character {
+            case "*": expression += ".*"
+            case "?": expression += "."
+            default: expression += NSRegularExpression.escapedPattern(for: String(character))
+            }
+        }
+        expression += "$"
+        guard let regex = try? NSRegularExpression(pattern: expression, options: [.caseInsensitive]) else { return false }
+        let range = NSRange(value.startIndex..., in: value)
+        return regex.firstMatch(in: value, range: range) != nil
     }
 }
 
@@ -1479,9 +1891,23 @@ exit "${status}"
     private var window: NSWindow!
     private var liveLogWindow: NSWindow?
     private var liveLogTextView: NSTextView?
+    private var liveLogSearchField: NSSearchField?
+    private var liveLogFilterPopup: NSPopUpButton?
     private var commandInputField: NSTextField?
     private var liveLogTimer: Timer?
     private var liveLogOffsets: [URL: UInt64] = [:]
+    private var liveLogFileIdentities: [URL: String] = [:]
+    private var liveLogLineBuffers: [URL: String] = [:]
+    private struct LiveLogEntry {
+        let source: String
+        let line: String
+        let timestampKey: String?
+        let sequence: UInt64
+    }
+    private var liveLogEntries: [LiveLogEntry] = []
+    private var liveLogSequence: UInt64 = 0
+    private var liveLogLastTimestampBySource: [String: String] = [:]
+    private var lastLoggedStatusDetail = ""
     private weak var mainScrollView: NSScrollView?
     private var statusItem: NSStatusItem?
     private var dropStripWindow: NSPanel?
@@ -1490,12 +1916,16 @@ exit "${status}"
     private var detailLabel: NSTextField!
     private var progressIndicator: NSProgressIndicator!
     private var startButton: NSButton!
+    private var isLaunchingMoonlight = false
+    private var isCancellingMoonlightLaunch = false
+    private var moonlightLogFiles: [Int32: URL] = [:]
     private var stopMoonlightButton: NSButton!
     private var stopButton: NSButton!
     private var serviceStatusButton: NSButton!
     private var windowsSSHTargetLabel: NSTextField!
     private var refreshHostsButton: NSButton!
     private weak var wakeSelectedHostButton: NSButton?
+    private weak var wakeSelectedHostHint: NSTextField?
     private var hosts: [CompanionHostRecord] = []
     private var hostPopup: NSPopUpButton?
     private var hostManagerWindow: NSWindow?
@@ -1504,8 +1934,16 @@ exit "${status}"
     private var hostAuthPopup: NSPopUpButton?
     private weak var hostIdentityRow: NSStackView?
     private weak var hostPasswordRow: NSStackView?
+    private weak var hostIdentityField: NSTextField?
+    private weak var hostChooseIdentityButton: NSButton?
     private var hostPasswordField: NSSecureTextField?
+    private weak var hostSavePasswordButton: NSButton?
+    private weak var hostClearPasswordButton: NSButton?
     private var hostCredentialStatus: NSTextField?
+    private var hostAddressProbeWorkItem: DispatchWorkItem?
+    private var hostAddressProbeGeneration = 0
+    private var systemSSHConfigurationProbePending = false
+    private var systemSSHConfigurationMatchesHost = false
     private var hostInternetCheckbox: NSButton?
     private var wakeMACField: NSTextField?
     private var wakeBroadcastField: NSTextField?
@@ -1553,6 +1991,7 @@ exit "${status}"
     }
 
     private var moonlightMonitorTimer: Timer?
+    private var moonlightStopProcess: Process?
     private var moonlightConnection: MoonlightConnection?
     private var moonlightFullscreenState: Bool?
     private var moonlightGameMouseModeActive = false
@@ -1562,6 +2001,7 @@ exit "${status}"
     private var lastMouseModeLogAt = Date.distantPast
     private var automaticServiceCheckProcess: Process?
     private var automaticServiceProcess: Process?
+    private var windowsAgentRefreshProcess: Process?
     private var dropOverlayTimer: Timer?
     private var latestMacReceiveTimer: Timer?
     private var latestWindowsReceiveTimer: Timer?
@@ -1573,20 +2013,23 @@ exit "${status}"
     private var windowsFileClipboardFailureStateSignature = ""
     private var dropOverlayManuallyShown = false
     private var dropOverlayMouseDownLocation: NSPoint?
-    private var dropOverlayLastDragLocation: NSPoint?
+    private var dropOverlayDragPasteboardChangeCount: Int?
+    private var dropOverlayLastIdlePasteboardChangeCount: Int?
     private let suppressWindowOnLaunch = AppDelegate.shouldSuppressWindowOnLaunch()
     private var dropOverlayMouseDownFrontmostName = ""
     private var dropOverlayMouseDownAt = Date.distantPast
     private var dropOverlayDragCaptured = false
-    private var dropOverlayRayHitUntil = Date.distantPast
     private var dropOverlayLastFileDragAt = Date.distantPast
     private let stalePromisedDropAge: TimeInterval = 6 * 60 * 60
-    private let dropOverlayActivationMargin: CGFloat = 128
     private let dropOverlayRefreshInterval: TimeInterval = 0.04
-    private let dropOverlayRayHitLatchInterval: TimeInterval = 0.35
     private let dropOverlayFileDragGraceInterval: TimeInterval = 0.45
     private var settings = CompanionSettings(values: [:])
     private var resourceURL: URL!
+
+    private var companionLogDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Moonlight Companion", isDirectory: true)
+    }
     private var commandServer: CompanionCommandServer?
 
     private var textFields: [String: NSTextField] = [:]
@@ -1621,6 +2064,7 @@ exit "${status}"
         self.resourceURL = resourceURL
         settings = SettingsFile.load(resourceURL: resourceURL)
         activeUILanguage = resolvedUILanguage(settings["MOONLIGHT_COMPANION_LANGUAGE"])
+        migrateCompanionLogs()
         applyDockVisibility()
         updateLoginItem()
         hosts = MoonlightHostDiscovery.candidateHosts(configuredAddress: settings["MOONLIGHT_HOST"])
@@ -1664,13 +2108,18 @@ exit "${status}"
         case "status":
             let connection = currentMoonlightConnection()
             let state: String
-            switch connection {
-            case .stopped: state = "moonlight: stopped"
-            case .streamingHost(let host): state = "moonlight: streaming " + host
-            case .unknownHost: state = "moonlight: streaming unknown-host"
+            if isLaunchingMoonlight {
+                state = "moonlight: connecting"
+            } else {
+                switch connection {
+                case .stopped: state = "moonlight: stopped"
+                case .streamingHost(let host): state = "moonlight: streaming " + host
+                case .unknownHost: state = "moonlight: idle"
+                }
             }
             return [state, "selected-host: \(settings["MOONLIGHT_HOST"])"].joined(separator: "\n")
         case "start", "start-moonlight":
+            guard !isBusy, !isLaunchingMoonlight else { return "error: Companion is busy" }
             if let address = arguments.dropFirst().first, !address.isEmpty {
                 _ = selectHost(address: address)
                 if textFields["MOONLIGHT_HOST"]?.stringValue != address {
@@ -1890,32 +2339,36 @@ exit "${status}"
         }
     }
 
-    private func moonlightCommandLine(for application: NSRunningApplication) -> String? {
+    private func moonlightLogProbe(for application: NSRunningApplication) -> MoonlightStreamProbe? {
+        let pid = application.processIdentifier
+        if moonlightLogFiles[pid] == nil {
+            moonlightLogFiles[pid] = MoonlightLogFile.forProcess(pid)
+        }
+        guard let logURL = moonlightLogFiles[pid],
+              let data = try? Data(contentsOf: logURL),
+              let log = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return MoonlightStreamProbe.parse(log: log)
+    }
+
+    private func requestedMoonlightTarget(for application: NSRunningApplication) -> String? {
+        // After the log has proved that a stream exists, preserve the CLI's
+        // hostname and optional custom port when selecting Companion services.
+        // Arguments alone must never establish the streaming state.
         let task = Process()
         let pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
-        task.arguments = ["-p", "\(application.processIdentifier)", "-o", "command="]
+        task.arguments = ["-p", String(application.processIdentifier), "-o", "command="]
         task.standardOutput = pipe
-        task.standardError = Pipe()
-        do {
-            try task.run()
-            task.waitUntilExit()
-        } catch {
-            return nil
-        }
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
         guard task.terminationStatus == 0 else { return nil }
-        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func moonlightTargetHost(for application: NSRunningApplication) -> String? {
-        guard let commandLine = moonlightCommandLine(for: application) else { return nil }
-        let arguments = commandLine.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-        guard let streamIndex = arguments.firstIndex(of: "stream"),
-              arguments.index(after: streamIndex) < arguments.endIndex else {
-            return nil
-        }
-        return arguments[arguments.index(after: streamIndex)]
+        let arguments = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+        guard let index = arguments.firstIndex(of: "stream"), arguments.index(after: index) < arguments.endIndex else { return nil }
+        return String(arguments[arguments.index(after: index)])
     }
 
     private func normalizedHost(_ value: String) -> String {
@@ -1927,12 +2380,17 @@ exit "${status}"
 
     private func currentMoonlightConnection() -> MoonlightConnection {
         let applications = moonlightApplications()
+        let runningPIDs = Set(applications.map(\.processIdentifier))
+        moonlightLogFiles = moonlightLogFiles.filter { runningPIDs.contains($0.key) }
         guard !applications.isEmpty else {
             return .stopped
         }
-        let targetHosts = applications.compactMap(moonlightTargetHost(for:))
-        if let targetHost = targetHosts.first {
-            return .streamingHost(targetHost)
+        for application in applications {
+            if let probe = moonlightLogProbe(for: application),
+               probe.isStreaming,
+               let targetHost = probe.host {
+                return .streamingHost(requestedMoonlightTarget(for: application) ?? targetHost)
+            }
         }
         return .unknownHost
     }
@@ -2028,8 +2486,8 @@ exit "${status}"
         }
         lastMouseModeLogMessage = message
         lastMouseModeLogAt = now
-        let logURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/moonlight-companion-launch.log")
+        let logURL = companionLogDirectory.appendingPathComponent("moonlight-companion-launch.log")
+        try? FileManager.default.createDirectory(at: companionLogDirectory, withIntermediateDirectories: true)
         let timestamp = ISO8601DateFormatter().string(from: now)
         let line = "\(timestamp) mouse-mode: \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
@@ -2040,6 +2498,25 @@ exit "${status}"
             try? handle.write(contentsOf: data)
         } else {
             try? data.write(to: logURL, options: .atomic)
+        }
+    }
+
+    private func appendAppLog(_ category: String, _ message: String) {
+        let logURL = companionLogDirectory.appendingPathComponent("moonlight-companion-events.log")
+        let formatter = ISO8601DateFormatter()
+        let line = "\(formatter.string(from: Date())) [\(category)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        do {
+            try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: logURL.path), let handle = try? FileHandle(forWritingTo: logURL) {
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                try data.write(to: logURL, options: .atomic)
+            }
+        } catch {
+            // The UI must continue to work if the optional event log cannot be written.
         }
     }
 
@@ -2191,7 +2668,12 @@ exit "${status}"
     }
 
     private func updateMoonlightActionButtons(_ connection: MoonlightConnection? = nil) {
-        guard !isBusy else {
+        if isLaunchingMoonlight {
+            startButton?.isEnabled = false
+            stopMoonlightButton?.isEnabled = !isCancellingMoonlightLaunch
+            return
+        }
+        guard !isBusy, moonlightStopProcess == nil else {
             startButton?.isEnabled = false
             stopMoonlightButton?.isEnabled = false
             return
@@ -2355,12 +2837,13 @@ exit "${status}"
 
     private func buildWindow() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 660),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "Moonlight Companion"
+        window.contentMinSize = NSSize(width: 900, height: 540)
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -2388,7 +2871,7 @@ exit "${status}"
         progressIndicator.isHidden = true
         progressIndicator.translatesAutoresizingMaskIntoConstraints = false
 
-        let form = NSStackView()
+        let form = CompanionFormStackView()
         form.orientation = .vertical
         form.alignment = .leading
         form.spacing = 14
@@ -2399,15 +2882,18 @@ exit "${status}"
         sshControls.orientation = .horizontal
         sshControls.alignment = .centerY
         sshControls.spacing = 8
-        sshControls.addArrangedSubview(text("WINDOWS_SSH"))
+        sshControls.addArrangedSubview(text("WINDOWS_SSH", width: 300, flexible: true))
         windowsSSHTargetLabel = NSTextField(labelWithString: "")
         windowsSSHTargetLabel.font = NSFont.systemFont(ofSize: 11)
         windowsSSHTargetLabel.textColor = .secondaryLabelColor
-        windowsSSHTargetLabel.lineBreakMode = .byTruncatingMiddle
+        windowsSSHTargetLabel.lineBreakMode = .byWordWrapping
+        windowsSSHTargetLabel.maximumNumberOfLines = 0
+        windowsSSHTargetLabel.preferredMaxLayoutWidth = 300
         windowsSSHTargetLabel.translatesAutoresizingMaskIntoConstraints = false
-        windowsSSHTargetLabel.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        windowsSSHTargetLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        windowsSSHTargetLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         sshControls.addArrangedSubview(windowsSSHTargetLabel)
-        form.addArrangedSubview(row("Windows SSH", sshControls))
+        form.addArrangedSubview(row("Windows SSH", sshControls, fillsWidth: true))
         let hostControls = NSStackView()
         hostControls.orientation = .horizontal
         hostControls.alignment = .centerY
@@ -2416,7 +2902,10 @@ exit "${status}"
         hostSelector.target = self
         hostSelector.action = #selector(hostSelectionChanged)
         hostSelector.translatesAutoresizingMaskIntoConstraints = false
-        hostSelector.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        hostSelector.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        hostSelector.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hostSelector.widthAnchor.constraint(greaterThanOrEqualToConstant: 240).isActive = true
+        hostSelector.cell?.lineBreakMode = .byTruncatingMiddle
         hostPopup = hostSelector
         popups["MOONLIGHT_HOST"] = hostSelector
         hostControls.addArrangedSubview(hostSelector)
@@ -2425,12 +2914,16 @@ exit "${status}"
         hostControls.addArrangedSubview(refreshHostsButton)
         let manageHostsButton = NSButton(title: uiText("Manage Hosts"), target: self, action: #selector(showHostManager))
         manageHostsButton.translatesAutoresizingMaskIntoConstraints = false
+        for button in [refreshHostsButton!, manageHostsButton] {
+            button.font = NSFont.systemFont(ofSize: 12)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         hostControls.addArrangedSubview(manageHostsButton)
-        form.addArrangedSubview(row("Moonlight Host", hostControls))
-        form.addArrangedSubview(row("Wake Host", makeWakeControls()))
+        form.addArrangedSubview(row("Moonlight Host", hostControls, fillsWidth: true))
+        form.addArrangedSubview(row("Wake Host", makeWakeControls(), fillsWidth: true))
         rebuildHostPopup()
         form.addArrangedSubview(row("Stream App", text("MOONLIGHT_STREAM_APP")))
-        form.addArrangedSubview(row("Moonlight App", text("MOONLIGHT_APP")))
+        form.addArrangedSubview(row("Moonlight App", text("MOONLIGHT_APP", flexible: true), fillsWidth: true))
 
         form.addArrangedSubview(sectionTitle("Stream"))
         form.addArrangedSubview(row("Resolution", text("MOONLIGHT_RESOLUTION")))
@@ -2440,6 +2933,7 @@ exit "${status}"
         form.addArrangedSubview(row("Launch Display", popup("MOONLIGHT_DISPLAY_INDEX", options: displayOptions())))
         form.addArrangedSubview(row("Video Codec", popup("MOONLIGHT_VIDEO_CODEC", items: ["HEVC", "H264", "AV1"])))
         form.addArrangedSubview(check("MOONLIGHT_HDR", title: "HDR"))
+        form.addArrangedSubview(check("MOONLIGHT_AUDIO_ON_HOST", title: "Play audio on host"))
         form.addArrangedSubview(row("System Keys", popup("MOONLIGHT_CAPTURE_SYSTEM_KEYS", items: ["always", "fullscreen", "never"])))
 
         form.addArrangedSubview(sectionTitle("Controls"))
@@ -2451,8 +2945,6 @@ exit "${status}"
             ("ko", uiText("Korean")),
             ("en", uiText("English"))
         ])
-        form.addArrangedSubview(row("Language", languageSelector))
-        // Remaining controls are built below.
         languageSelector.target = self
         languageSelector.action = #selector(languageSelectionChanged)
         languagePopup = languageSelector
@@ -2474,8 +2966,8 @@ exit "${status}"
         form.addArrangedSubview(row("TCP I/O Timeout", text("MOONLIGHT_CLIPBOARD_TCP_IO_TIMEOUT_MS", width: 96)))
 
         form.addArrangedSubview(sectionTitle("Transfer"))
-        form.addArrangedSubview(row("Mac Receive Dir", text("MOONLIGHT_TRANSFER_MAC_DIR", width: 520)))
-        form.addArrangedSubview(row("Windows Receive Dir", text("MOONLIGHT_TRANSFER_WINDOWS_DIR", width: 520)))
+        form.addArrangedSubview(row("Mac Receive Dir", text("MOONLIGHT_TRANSFER_MAC_DIR", width: 520, flexible: true), fillsWidth: true))
+        form.addArrangedSubview(row("Windows Receive Dir", text("MOONLIGHT_TRANSFER_WINDOWS_DIR", width: 520, flexible: true), fillsWidth: true))
         form.addArrangedSubview(check("MOONLIGHT_TRANSFER_DROP_OVERLAY", title: "Use Moonlight window as file drop target"))
         form.addArrangedSubview(check("MOONLIGHT_TRANSFER_OVERSIZE_DIRECT", title: "Send oversized drops directly to Windows receive folder"))
         form.addArrangedSubview(check("MOONLIGHT_TRANSFER_SCREEN_DROP_AUTO_PASTE", title: "Paste after Moonlight window or strip drops"))
@@ -2512,30 +3004,24 @@ exit "${status}"
         cancelTransferButton = NSButton(title: uiText("Cancel"), target: self, action: #selector(cancelTransferOperation))
         cancelTransferButton.translatesAutoresizingMaskIntoConstraints = false
         cancelTransferButton.isEnabled = false
-        let transferDropButtons = NSStackView(views: [dropOverlayButton, dropStripButton, testTransferButton, cancelTransferButton])
-        transferDropButtons.orientation = .horizontal
-        transferDropButtons.alignment = .centerY
-        transferDropButtons.spacing = 10
-        transferDropButtons.translatesAutoresizingMaskIntoConstraints = false
-        form.addArrangedSubview(row("Drop Actions", transferDropButtons))
-        let transferMacFolderButtons = NSStackView(views: [openMacReceiveButton, revealMacReceiveButton, copyMacReceiveButton])
-        transferMacFolderButtons.orientation = .horizontal
-        transferMacFolderButtons.alignment = .centerY
-        transferMacFolderButtons.spacing = 10
-        transferMacFolderButtons.translatesAutoresizingMaskIntoConstraints = false
-        form.addArrangedSubview(row("Mac Folders", transferMacFolderButtons))
-        let transferWindowsFolderButtons = NSStackView(views: [openWindowsReceiveButton, revealWindowsReceiveButton, copyWindowsReceiveButton])
-        transferWindowsFolderButtons.orientation = .horizontal
-        transferWindowsFolderButtons.alignment = .centerY
-        transferWindowsFolderButtons.spacing = 10
-        transferWindowsFolderButtons.translatesAutoresizingMaskIntoConstraints = false
-        form.addArrangedSubview(row("Windows Folders", transferWindowsFolderButtons))
+        let transferDropButtons = CompanionActionRows([dropOverlayButton, dropStripButton, testTransferButton, cancelTransferButton])
+        form.addArrangedSubview(row("Drop Actions", transferDropButtons, fillsWidth: true))
+        let transferMacFolderButtons = CompanionActionRows([openMacReceiveButton, revealMacReceiveButton, copyMacReceiveButton])
+        form.addArrangedSubview(row("Mac Folders", transferMacFolderButtons, fillsWidth: true))
+        let transferWindowsFolderButtons = CompanionActionRows([openWindowsReceiveButton, revealWindowsReceiveButton, copyWindowsReceiveButton])
+        form.addArrangedSubview(row("Windows Folders", transferWindowsFolderButtons, fillsWidth: true))
 
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        constrainFormRows(form)
         scrollView.documentView = form
+        NSLayoutConstraint.activate([
+            form.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            form.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            form.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor, constant: -4)
+        ])
         mainScrollView = scrollView
 
         startButton = NSButton(title: uiText("Start Moonlight"), target: self, action: #selector(startMoonlight))
@@ -2559,6 +3045,10 @@ exit "${status}"
 
         let quitButton = NSButton(title: uiText("Quit"), target: self, action: #selector(quit))
         quitButton.translatesAutoresizingMaskIntoConstraints = false
+        for button in [startButton!, stopMoonlightButton!, stopButton!, serviceStatusButton!, logsButton, permissionsButton, quitButton] {
+            button.font = NSFont.systemFont(ofSize: 12)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
 
         content.addSubview(header)
         content.addSubview(statusLabel)
@@ -2696,9 +3186,22 @@ exit "${status}"
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField,
-              textFields.values.contains(where: { $0 === field }) else { return }
+        guard let field = notification.object as? NSTextField else { return }
+        if let key = hostEditorFields.first(where: { $0.value === field })?.key {
+            if key == "address" || key == "sshAddress" {
+                scheduleHostAddressProbe(delay: 0)
+            }
+            return
+        }
+        guard textFields.values.contains(where: { $0 === field }) else { return }
         _ = saveSettings()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              let key = hostEditorFields.first(where: { $0.value === field })?.key,
+              key == "address" || key == "sshAddress" else { return }
+        scheduleHostAddressProbe()
     }
 
     private func rebuildLocalizedInterface() {
@@ -2714,6 +3217,11 @@ exit "${status}"
         hostCredentialStatus = nil
         hostInternetCheckbox = nil
         editingHostAddress = nil
+        hostAddressProbeWorkItem?.cancel()
+        hostAddressProbeWorkItem = nil
+        hostAddressProbeGeneration += 1
+        systemSSHConfigurationProbePending = false
+        systemSSHConfigurationMatchesHost = false
 
         window?.close()
         textFields.removeAll()
@@ -2766,6 +3274,7 @@ exit "${status}"
                 let title = lastHostMenuTitle(lastHost)
                 let item = menuItem(title, action: #selector(startMoonlightFromStatusItem(_:)))
                 item.representedObject = lastHost?.address ?? lastAddress
+                item.isEnabled = !isBusy
                 menu.addItem(item)
             }
         }
@@ -2780,6 +3289,7 @@ exit "${status}"
                 item.target = self
                 item.representedObject = host.address
                 item.toolTip = host.servicePortSummary
+                item.isEnabled = !isBusy
                 hostMenu.addItem(item)
             }
         }
@@ -2850,6 +3360,7 @@ exit "${status}"
     }
 
     @objc private func startMoonlightFromStatusItem(_ sender: NSMenuItem) {
+        guard !isBusy, !isLaunchingMoonlight else { return }
         guard let address = sender.representedObject as? String else { return }
         if !selectHost(address: address) {
             settings["MOONLIGHT_HOST"] = address
@@ -2878,9 +3389,7 @@ exit "${status}"
                 "LimitLoadToSessionType": "Aqua"
             ]
             do {
-                try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                try data.write(to: url, options: .atomic)
+                try writeLoginAgentIfChanged(plist, to: url)
                 let domain = "gui/\(getuid())"
                 if !launchctl(arguments: ["print", "\(domain)/com.lunamana.moonlight-companion"]) {
                     _ = launchctl(arguments: ["bootstrap", domain, url.path])
@@ -2918,15 +3427,35 @@ exit "${status}"
         return label
     }
 
-    private func row(_ title: String, _ control: NSView) -> NSStackView {
-        let label = NSTextField(labelWithString: uiText(title))
+    private func constrainFormRows(_ form: NSStackView) {
+        for view in form.arrangedSubviews {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
+        }
+    }
+
+    private func row(_ title: String, _ control: NSView, fillsWidth: Bool = false) -> NSStackView {
+        let label = NSTextField(wrappingLabelWithString: uiText(title))
         label.font = NSFont.systemFont(ofSize: 12)
         label.alignment = .right
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.preferredMaxLayoutWidth = 210
         label.translatesAutoresizingMaskIntoConstraints = false
         label.widthAnchor.constraint(equalToConstant: 210).isActive = true
 
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+        control.translatesAutoresizingMaskIntoConstraints = false
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let stack = NSStackView(views: [label, control])
+        if !fillsWidth {
+            let spacer = NSView()
+            spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+            stack.addArrangedSubview(spacer)
+        }
         stack.orientation = .horizontal
+        stack.distribution = .fill
         stack.alignment = .centerY
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -2938,21 +3467,28 @@ exit "${status}"
         button.translatesAutoresizingMaskIntoConstraints = false
         wakeSelectedHostButton = button
 
-        let hint = NSTextField(labelWithString: uiText("Set MAC address in Manage Hosts to enable."))
+        let hint = NSTextField(labelWithString: "")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.lineBreakMode = .byTruncatingTail
+        hint.maximumNumberOfLines = 0
+        hint.lineBreakMode = .byWordWrapping
+        hint.preferredMaxLayoutWidth = 360
         hint.translatesAutoresizingMaskIntoConstraints = false
+        hint.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hint.toolTip = ""
+        wakeSelectedHostHint = hint
 
         let controls = NSStackView(views: [button, hint])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 10
         controls.translatesAutoresizingMaskIntoConstraints = false
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
         return controls
     }
 
-    private func text(_ key: String, width: CGFloat = 360) -> NSTextField {
+    private func text(_ key: String, width: CGFloat = 360, flexible: Bool = false) -> NSTextField {
         let value: String
         if key == "MOONLIGHT_BITRATE", let kbps = Double(settings[key]) {
             value = Self.formatMbps(kbps / 1000)
@@ -2961,7 +3497,12 @@ exit "${status}"
         }
         let field = NSTextField(string: value)
         field.translatesAutoresizingMaskIntoConstraints = false
-        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        if flexible {
+            field.widthAnchor.constraint(greaterThanOrEqualToConstant: min(width, 220)).isActive = true
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        } else {
+            field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        }
         field.delegate = self
         textFields[key] = field
         return field
@@ -3018,7 +3559,7 @@ exit "${status}"
             popup.addItem(withTitle: fallback)
             values = [selectedAddress]
         } else {
-            popup.addItems(withTitles: hosts.map(\.displayTitle))
+            popup.addItems(withTitles: hosts.map(compactHostTitle))
         }
         popupValues["MOONLIGHT_HOST"] = values
         if let index = values.firstIndex(where: { CompanionHostRecord.normalizedAddress($0) == CompanionHostRecord.normalizedAddress(selectedAddress) }) {
@@ -3028,25 +3569,38 @@ exit "${status}"
         }
         popup.toolTip = hosts.first(where: {
             CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(popupValues["MOONLIGHT_HOST"]?[popup.indexOfSelectedItem] ?? "")
-        }).map { "\($0.serviceProbeDetail)\n\($0.servicePortSummary)" }
-        let selectedHost = hosts.first(where: {
-            CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(selectedAddress)
-        })
-        wakeSelectedHostButton?.isEnabled = selectedHost?.isOnline == false
-            && !(selectedHost?.wakeMACAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }).map { "\($0.displayTitle)\n\($0.serviceProbeDetail)\n\($0.servicePortSummary)" }
+        updateWakeButtonState()
         rebuildStatusMenu()
+    }
+
+    private func compactHostTitle(_ host: CompanionHostRecord) -> String {
+        host.displayTitle
+            .replacingOccurrences(of: uiText("Available for Companion services"), with: uiText("Companion available"))
+            .replacingOccurrences(of: uiText("Unavailable for Companion services"), with: uiText("Companion unavailable"))
     }
 
     private func mergeHost(_ host: CompanionHostRecord, into hosts: inout [CompanionHostRecord]) {
         if let index = hosts.firstIndex(where: { $0.matches(host) }) {
-            hosts[index] = host
+            var updated = host
+            if updated.wakeMACAddress.isEmpty {
+                updated.wakeMACAddress = hosts[index].wakeMACAddress
+            }
+            if updated.wakeBroadcastAddress == "255.255.255.255",
+               hosts[index].wakeBroadcastAddress != "255.255.255.255" {
+                updated.wakeBroadcastAddress = hosts[index].wakeBroadcastAddress
+            }
+            if updated.wakePort == 9, hosts[index].wakePort != 9 {
+                updated.wakePort = hosts[index].wakePort
+            }
+            hosts[index] = updated
         } else {
             hosts.append(host)
         }
     }
 
     private func refreshMoonlightHosts(showStatus: Bool) {
-        guard !isRefreshingHosts else { return }
+        guard !isRefreshingHosts, !isLaunchingMoonlight else { return }
         isRefreshingHosts = true
         refreshHostsButton?.isEnabled = false
         if showStatus {
@@ -3059,6 +3613,21 @@ exit "${status}"
         let appPath = settings["MOONLIGHT_APP"]
         let launcherPath = resourceURL.appendingPathComponent("mac/moonlight-companion-launch.sh").path
         let configPath = SettingsFile.userURL.path
+
+        // Persist candidates before the potentially slow application and
+        // service probes finish, so newly detected hosts are immediately
+        // available in Host Management.
+        let candidateList = candidates.sorted {
+            $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+        }
+        hosts = candidateList
+        rebuildHostPopup()
+        reloadHostManagerList(selectAddress: selectedHostAddress())
+        do {
+            try MoonlightHostDiscovery.saveHosts(candidateList)
+        } catch {
+            appendAppLog("error", "Could not save detected host candidates: \(error.localizedDescription)")
+        }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var probed: [CompanionHostRecord] = []
@@ -3080,12 +3649,20 @@ exit "${status}"
             let sorted = merged.sorted {
                 $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
             }
-            try? MoonlightHostDiscovery.saveHosts(sorted)
+            do {
+                try MoonlightHostDiscovery.saveHosts(sorted)
+                self?.appendAppLog("hosts", "Saved \(sorted.count) discovered or configured hosts.")
+            } catch {
+                self?.appendAppLog("error", "Could not save discovered hosts: \(error.localizedDescription)")
+            }
 
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.hosts = sorted
                 self.rebuildHostPopup()
+                self.reloadHostManagerList(selectAddress: self.selectedHostAddress())
+                self.refreshSelectedHostMACFieldIfEmpty()
+                self.refreshSelectedHostNameFieldIfEmpty()
                 self.isRefreshingHosts = false
                 self.refreshHostsButton?.isEnabled = !self.isBusy
                 let available = sorted.filter { $0.appProbeSucceeded && $0.serviceProbeSucceeded == true }.count
@@ -3141,8 +3718,27 @@ exit "${status}"
         let selectedHost = hosts.first {
             CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(selectedAddress)
         }
-        wakeSelectedHostButton?.isEnabled = selectedHost?.isOnline == false
-            && !(selectedHost?.wakeMACAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let message: String
+        let enabled: Bool
+        if selectedHost == nil || selectedAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            enabled = false
+            message = "Select a host to enable Wake-on-LAN."
+        } else if selectedHost?.isOnline == nil {
+            enabled = false
+            message = "Host status unknown; refresh hosts first."
+        } else if selectedHost?.isOnline == true {
+            enabled = false
+            message = "Host is online; Wake-on-LAN is disabled."
+        } else if selectedHost?.wakeMACAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            enabled = false
+            message = "Configure a host MAC address before sending Wake-on-LAN."
+        } else {
+            enabled = true
+            message = "Host is offline; Wake-on-LAN is available."
+        }
+        wakeSelectedHostButton?.isEnabled = enabled
+        wakeSelectedHostHint?.stringValue = uiText(message)
+        wakeSelectedHostHint?.toolTip = uiText(message)
     }
 
     private func selectHost(address: String) -> Bool {
@@ -3199,6 +3795,7 @@ exit "${status}"
     }
 
     @objc private func showHostManager() {
+        syncHostRecordsForManagement()
         if let hostManagerWindow {
             hostManagerWindow.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -3206,17 +3803,18 @@ exit "${status}"
         }
 
         let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 860, height: 760),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        panel.title = uiText("Internet Hosts")
+        panel.title = uiText("Host Management")
+        panel.contentMinSize = NSSize(width: 900, height: 540)
         panel.isReleasedWhenClosed = false
         panel.center()
         panel.delegate = self
 
-        let root = NSStackView()
+        let root = CompanionFormStackView()
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 12
@@ -3224,15 +3822,24 @@ exit "${status}"
 
         let selectorRow = NSStackView()
         selectorRow.orientation = .horizontal
+        selectorRow.alignment = .centerY
         selectorRow.spacing = 8
         let selector = NSPopUpButton()
         selector.target = self
         selector.action = #selector(hostManagerSelectionChanged)
-        selector.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        selector.translatesAutoresizingMaskIntoConstraints = false
+        selector.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        selector.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        selector.cell?.lineBreakMode = .byTruncatingMiddle
+        selector.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
         hostManagerPopup = selector
         selectorRow.addArrangedSubview(selector)
+        let refresh = NSButton(title: uiText("Refresh Hosts"), target: self, action: #selector(refreshHostsAction))
+        refresh.setContentCompressionResistancePriority(.required, for: .horizontal)
+        selectorRow.addArrangedSubview(refresh)
         for (title, action) in [("Add", #selector(addManagedHost)), ("Delete", #selector(deleteManagedHost))] {
             let button = NSButton(title: uiText(title), target: self, action: action)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
             selectorRow.addArrangedSubview(button)
         }
         root.addArrangedSubview(selectorRow)
@@ -3247,9 +3854,10 @@ exit "${status}"
         ] {
             let field = NSTextField(string: "")
             field.translatesAutoresizingMaskIntoConstraints = false
-            field.widthAnchor.constraint(equalToConstant: 440).isActive = true
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            field.delegate = self
             hostEditorFields[key] = field
-            form.addArrangedSubview(row(title, field))
+            form.addArrangedSubview(row(title, field, fillsWidth: true))
         }
         let authPopup = NSPopUpButton()
         authPopup.addItems(withTitles: [uiText("SSH Configuration / Agent"), uiText("SSH Identity File"), uiText("SSH Password")])
@@ -3260,35 +3868,57 @@ exit "${status}"
 
         let identityField = NSTextField(string: "")
         identityField.translatesAutoresizingMaskIntoConstraints = false
-        identityField.widthAnchor.constraint(equalToConstant: 350).isActive = true
+        identityField.widthAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
+        identityField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        identityField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         hostEditorFields["sshIdentityFile"] = identityField
+        hostIdentityField = identityField
         let chooseIdentity = NSButton(title: uiText("Choose SSH Identity"), target: self, action: #selector(chooseSSHIdentityFile))
+        chooseIdentity.font = NSFont.systemFont(ofSize: 12)
+        chooseIdentity.setContentCompressionResistancePriority(.required, for: .horizontal)
+        hostChooseIdentityButton = chooseIdentity
         let identityRow = NSStackView(views: [identityField, chooseIdentity])
         identityRow.orientation = .horizontal
+        identityRow.alignment = .centerY
         identityRow.spacing = 6
-        let identityFormRow = row("SSH Identity File", identityRow)
+        let identityFormRow = row("SSH Identity File", identityRow, fillsWidth: true)
         hostIdentityRow = identityFormRow
         form.addArrangedSubview(identityFormRow)
 
         let passwordField = NSSecureTextField(string: "")
         passwordField.translatesAutoresizingMaskIntoConstraints = false
-        passwordField.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        passwordField.widthAnchor.constraint(greaterThanOrEqualToConstant: 250).isActive = true
+        passwordField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        passwordField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         hostPasswordField = passwordField
         let credentialActions = NSStackView()
         credentialActions.orientation = .horizontal
         credentialActions.spacing = 6
-        credentialActions.addArrangedSubview(NSButton(title: uiText("Save"), target: self, action: #selector(saveSSHPassword)))
-        credentialActions.addArrangedSubview(NSButton(title: uiText("Clear Saved Password"), target: self, action: #selector(clearSSHPassword)))
+        let savePassword = NSButton(title: uiText("Save"), target: self, action: #selector(saveSSHPassword))
+        let clearPassword = NSButton(title: uiText("Clear Saved Password"), target: self, action: #selector(clearSSHPassword))
+        for button in [savePassword, clearPassword] {
+            button.font = NSFont.systemFont(ofSize: 12)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        hostSavePasswordButton = savePassword
+        hostClearPasswordButton = clearPassword
+        credentialActions.addArrangedSubview(savePassword)
+        credentialActions.addArrangedSubview(clearPassword)
         let credentialRow = NSStackView(views: [passwordField, credentialActions])
         credentialRow.orientation = .horizontal
+        credentialRow.alignment = .centerY
         credentialRow.spacing = 6
-        let passwordFormRow = row("SSH Password", credentialRow)
+        let passwordFormRow = row("SSH Password", credentialRow, fillsWidth: true)
         hostPasswordRow = passwordFormRow
         form.addArrangedSubview(passwordFormRow)
-        let credentialStatus = NSTextField(labelWithString: uiText("Password is stored in the macOS Keychain."))
+        let credentialStatus = NSTextField(wrappingLabelWithString: uiText("Password is stored in the macOS Keychain."))
+        credentialStatus.font = NSFont.systemFont(ofSize: 11)
         credentialStatus.textColor = .secondaryLabelColor
+        credentialStatus.maximumNumberOfLines = 0
+        credentialStatus.lineBreakMode = .byWordWrapping
+        credentialStatus.preferredMaxLayoutWidth = 760
         hostCredentialStatus = credentialStatus
-        form.addArrangedSubview(credentialStatus)
+        form.addArrangedSubview(row("", credentialStatus, fillsWidth: true))
 
         for (key, title) in [
             ("moonlightPorts", "Moonlight Ports"), ("capslockPort", "Caps Lock Port"),
@@ -3299,7 +3929,7 @@ exit "${status}"
         ] {
             let field = NSTextField(string: "")
             field.translatesAutoresizingMaskIntoConstraints = false
-            field.widthAnchor.constraint(equalToConstant: 440).isActive = true
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             if key == "moonlightPorts" {
                 field.isEditable = false
                 field.isSelectable = true
@@ -3307,18 +3937,18 @@ exit "${status}"
                 field.toolTip = uiText("Moonlight protocol ports are fixed and shown for forwarding reference only.")
             }
             hostEditorFields[key] = field
-            form.addArrangedSubview(row(title, field))
+            form.addArrangedSubview(row(title, field, fillsWidth: true))
         }
         hostInternetCheckbox = NSButton(checkboxWithTitle: uiText("Internet host"), target: nil, action: nil)
         hostInternetCheckbox?.state = .on
-        form.addArrangedSubview(hostInternetCheckbox!)
+        form.addArrangedSubview(row("", hostInternetCheckbox!))
         root.addArrangedSubview(form)
 
         let note = NSTextField(wrappingLabelWithString: uiText("Moonlight ports must also be forwarded on the router to Sunshine. The Moonlight client uses its own protocol ports; Companion stores this list as a per-host forwarding reference."))
         note.font = NSFont.systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
-        note.maximumNumberOfLines = 3
-        note.preferredMaxLayoutWidth = 650
+        note.maximumNumberOfLines = 0
+        note.preferredMaxLayoutWidth = 780
         root.addArrangedSubview(note)
 
         let actions = NSStackView()
@@ -3330,30 +3960,105 @@ exit "${status}"
         actions.addArrangedSubview(edit)
         actions.addArrangedSubview(save)
         actions.addArrangedSubview(close)
-        root.addArrangedSubview(actions)
-
-        panel.contentView?.addSubview(root)
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        constrainFormRows(form)
+        constrainFormRows(root)
+        scrollView.documentView = root
+        panel.contentView?.addSubview(scrollView)
+        panel.contentView?.addSubview(actions)
         NSLayoutConstraint.activate([
-            root.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor, constant: 20),
-            root.trailingAnchor.constraint(lessThanOrEqualTo: panel.contentView!.trailingAnchor, constant: -20),
-            root.topAnchor.constraint(equalTo: panel.contentView!.topAnchor, constant: 18)
+            scrollView.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor, constant: 20),
+            scrollView.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor, constant: -20),
+            scrollView.topAnchor.constraint(equalTo: panel.contentView!.topAnchor, constant: 18),
+            scrollView.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -12),
+            root.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            root.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            root.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor, constant: -4),
+            actions.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor, constant: 20),
+            actions.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor, constant: -18)
         ])
         hostManagerWindow = panel
         reloadHostManagerList(selectAddress: selectedHostAddress())
-        if let address = selectedHostAddress(), let host = hosts.first(where: { $0.isInternetHost && CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(address) }) {
+        if let address = selectedHostAddress(), let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(address) }) {
             loadHostIntoEditor(host)
         } else {
             clearHostEditor()
         }
+        scheduleHostAddressProbe(delay: 0)
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func syncHostRecordsForManagement() {
+        let selectedAddress = selectedHostAddress()
+        let candidates = MoonlightHostDiscovery.candidateHosts(configuredAddress: settings["MOONLIGHT_HOST"])
+        guard !candidates.isEmpty else { return }
+        hosts = candidates.sorted {
+            $0.displayTitle.localizedCaseInsensitiveCompare($1.displayTitle) == .orderedAscending
+        }
+        try? MoonlightHostDiscovery.saveHosts(hosts)
+        rebuildHostPopup()
+        reloadHostManagerList(selectAddress: selectedAddress)
+        refreshSelectedHostNameFieldIfEmpty()
+        if let host = managedHostSelection(), host.wakeMACAddress.isEmpty == false {
+            let fieldIsEmpty = hostEditorFields["wakeMACAddress"]?.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            if fieldIsEmpty { hostEditorFields["wakeMACAddress"]?.stringValue = host.wakeMACAddress }
+        }
+    }
+
+    private func refreshSelectedHostMACFieldIfEmpty() {
+        guard let selected = managedHostSelection(), !selected.wakeMACAddress.isEmpty,
+              let field = hostEditorFields["wakeMACAddress"],
+              field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        field.stringValue = selected.wakeMACAddress
+    }
+
+    private func refreshSelectedHostNameFieldIfEmpty() {
+        guard let selected = managedHostSelection(),
+              let name = MoonlightHostDiscovery.detectedHostName(for: selected.address),
+              let field = hostEditorFields["name"],
+              field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        field.stringValue = name
+    }
+
+    private func migrateCompanionLogs() {
+        let oldDirectory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs", isDirectory: true)
+        let fileManager = FileManager.default
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: oldDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        try? fileManager.createDirectory(at: companionLogDirectory, withIntermediateDirectories: true)
+        for source in files where source.lastPathComponent.hasPrefix("moonlight-") && source.pathExtension == "log" {
+            guard (try? source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let destination = companionLogDirectory.appendingPathComponent(source.lastPathComponent)
+            if !fileManager.fileExists(atPath: destination.path) {
+                try? fileManager.moveItem(at: source, to: destination)
+                continue
+            }
+            guard let oldData = try? Data(contentsOf: source), !oldData.isEmpty,
+                  let handle = try? FileHandle(forWritingTo: destination) else { continue }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data("\n--- migrated from Library/Logs ---\n".utf8))
+            try? handle.write(contentsOf: oldData)
+            try? fileManager.removeItem(at: source)
+        }
+    }
+
     private func reloadHostManagerList(selectAddress: String?) {
         guard let popup = hostManagerPopup else { return }
-        let managedHosts = hosts.filter(\.isInternetHost)
+        let managedHosts = hosts
         popup.removeAllItems()
-        popup.addItems(withTitles: managedHosts.map(\.displayTitle))
+        popup.addItems(withTitles: managedHosts.map(compactHostTitle))
         if let selectAddress,
            let index = managedHosts.firstIndex(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(selectAddress) }) {
             popup.selectItem(at: index)
@@ -3363,11 +4068,12 @@ exit "${status}"
     private func managedHostSelection() -> CompanionHostRecord? {
         guard let popup = hostManagerPopup else { return nil }
         let index = popup.indexOfSelectedItem
-        let managedHosts = hosts.filter(\.isInternetHost)
+        let managedHosts = hosts
         return managedHosts.indices.contains(index) ? managedHosts[index] : nil
     }
 
     private func loadHostIntoEditor(_ host: CompanionHostRecord) {
+        hostManagerPopup?.toolTip = "\(host.displayTitle)\n\(host.servicePortSummary)"
         hostEditorFields["name"]?.stringValue = host.name
         hostEditorFields["address"]?.stringValue = host.address
         hostEditorFields["sshAddress"]?.stringValue = host.sshAddress
@@ -3388,13 +4094,118 @@ exit "${status}"
         hostInternetCheckbox?.state = host.isInternetHost ? .on : .off
         editingHostAddress = host.address
         hostAuthenticationChanged()
+        scheduleHostAddressProbe(delay: 0)
+    }
+
+    private func systemSSHConfigurationTargets(address: String, sshAddress: String) -> [String] {
+        [sshAddress, settings["WINDOWS_SSH"], address]
+    }
+
+    private func scheduleHostAddressProbe(delay: TimeInterval = 0.55) {
+        hostAddressProbeWorkItem?.cancel()
+        hostAddressProbeGeneration += 1
+        let generation = hostAddressProbeGeneration
+        let address = hostEditorFields["address"]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sshAddress = hostEditorFields["sshAddress"]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targets = systemSSHConfigurationTargets(address: address, sshAddress: sshAddress)
+        guard !address.isEmpty else {
+            systemSSHConfigurationProbePending = false
+            systemSSHConfigurationMatchesHost = false
+            hostAuthenticationChanged()
+            return
+        }
+
+        systemSSHConfigurationProbePending = true
+        systemSSHConfigurationMatchesHost = false
+        hostAuthenticationChanged()
+        let workItem = DispatchWorkItem { [weak self] in
+            DispatchQueue.global(qos: .utility).async {
+                let matchingTarget = SystemSSHConfiguration.matchingTarget(in: targets)
+                let detectedName = MoonlightHostDiscovery.detectedHostName(for: address)
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.hostAddressProbeGeneration == generation,
+                          self.hostEditorFields["address"]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == address,
+                          self.hostEditorFields["sshAddress"]?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == sshAddress else { return }
+                    self.hostAddressProbeWorkItem = nil
+                    self.systemSSHConfigurationProbePending = false
+                    self.systemSSHConfigurationMatchesHost = matchingTarget != nil
+                    if let detectedName,
+                       let nameField = self.hostEditorFields["name"],
+                       nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        nameField.stringValue = detectedName
+                    }
+                    self.hostAuthenticationChanged()
+                }
+            }
+        }
+        hostAddressProbeWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     @objc private func hostAuthenticationChanged() {
         let mode = hostAuthPopup?.indexOfSelectedItem ?? 0
-        hostIdentityRow?.isHidden = mode != 1
-        hostPasswordRow?.isHidden = mode != 2
-        hostCredentialStatus?.isHidden = mode != 2
+        let usesSystemSSHConfiguration = mode == 0
+        let usesKey = mode == 1
+        let usesPassword = mode == 2
+        hostIdentityRow?.isHidden = false
+        hostPasswordRow?.isHidden = false
+        hostCredentialStatus?.isHidden = false
+
+        hostAuthPopup?.item(at: 0)?.isEnabled = systemSSHConfigurationMatchesHost
+        hostAuthPopup?.toolTip = uiText(systemSSHConfigurationMatchesHost
+            ? "A matching system SSH configuration was found."
+            : "SSH configuration / agent authentication is unavailable for this host.")
+        let systemManagedFields = usesSystemSSHConfiguration && systemSSHConfigurationMatchesHost
+        for key in ["sshAddress", "sshUser", "sshPort"] {
+            guard let field = hostEditorFields[key] else { continue }
+            field.isEnabled = !systemManagedFields
+            field.isEditable = !systemManagedFields
+            field.placeholderString = systemManagedFields ? uiText("Managed by system SSH") : ""
+            field.toolTip = systemManagedFields ? uiText("System SSH configuration provides this field.") : nil
+        }
+
+        hostIdentityField?.isEnabled = usesKey
+        hostIdentityField?.isEditable = usesKey
+        hostIdentityField?.placeholderString = uiText(usesKey
+            ? "Choose a private key" : "Not used by this authentication method")
+        hostIdentityField?.toolTip = uiText(
+            usesKey
+                ? "Select a private key file for SSH key authentication."
+                : (usesPassword
+                    ? "SSH password authentication does not use a private key file."
+                    : "SSH config/agent authentication does not use a private key file.")
+        )
+        hostChooseIdentityButton?.isEnabled = usesKey
+
+        hostPasswordField?.isEnabled = usesPassword
+        hostPasswordField?.isEditable = usesPassword
+        hostPasswordField?.placeholderString = uiText(usesPassword
+            ? "Enter password, then save" : "Not used by this authentication method")
+        hostPasswordField?.toolTip = uiText(
+            usesPassword
+                ? "Enter the SSH password, then save it to Keychain."
+                : (usesKey
+                    ? "SSH key authentication does not use a password field."
+                    : "SSH configuration / agent authentication does not use a password field.")
+        )
+        hostSavePasswordButton?.isEnabled = usesPassword
+        hostClearPasswordButton?.isEnabled = usesPassword
+        if usesSystemSSHConfiguration {
+            hostCredentialStatus?.stringValue = systemSSHConfigurationProbePending
+                ? uiText("Checking system SSH configuration...")
+                : uiText(systemSSHConfigurationMatchesHost
+                    ? "A matching system SSH configuration was found."
+                    : "SSH configuration / agent authentication is unavailable for this host.")
+        } else if usesPassword {
+            hostCredentialStatus?.stringValue = SSHCredentialStore.password(for: selectedEditorCredentialAccount()) == nil
+                ? uiText("No SSH password saved.")
+                : uiText("Password is stored in the macOS Keychain.")
+        } else {
+            hostCredentialStatus?.stringValue = uiText(usesKey
+                ? "SSH key authentication does not use a password field."
+                : "SSH configuration / agent authentication does not use a password field.")
+        }
     }
 
     @objc private func chooseSSHIdentityFile() {
@@ -3535,13 +4346,21 @@ exit "${status}"
         var host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(address) })
             ?? editedHost
             ?? CompanionHostRecord(name: "", uuid: "", address: address)
-        host.name = value("name")
+        let enteredName = value("name")
+        host.name = enteredName.isEmpty
+            ? (MoonlightHostDiscovery.detectedHostName(for: address) ?? enteredName)
+            : enteredName
         host.address = address
         host.isInternetHost = hostInternetCheckbox?.state == .on
         host.sshAddress = value("sshAddress")
         host.sshUser = value("sshUser")
         host.sshPort = value("sshPort")
         host.sshAuthMethod = ["config", "key", "password"][min(max(hostAuthPopup?.indexOfSelectedItem ?? 0, 0), 2)]
+        if host.sshAuthMethod == "config" && SystemSSHConfiguration.matchingTarget(in: systemSSHConfigurationTargets(address: address, sshAddress: value("sshAddress"))) == nil {
+            showFailure("SSH configuration / agent authentication is unavailable for this host.")
+            scheduleHostAddressProbe(delay: 0)
+            return
+        }
         host.sshIdentityFile = value("sshIdentityFile")
         if host.sshAuthMethod == "key" && !FileManager.default.fileExists(atPath: host.sshIdentityFile) {
             showFailure("Private key file does not exist.")
@@ -3589,11 +4408,24 @@ exit "${status}"
         hostCredentialStatus = nil
         hostInternetCheckbox = nil
         editingHostAddress = nil
+        hostAddressProbeWorkItem?.cancel()
+        hostAddressProbeWorkItem = nil
+        hostAddressProbeGeneration += 1
+        systemSSHConfigurationProbePending = false
+        systemSSHConfigurationMatchesHost = false
     }
 
     private func check(_ key: String, title: String) -> NSButton {
         let button = NSButton(checkboxWithTitle: uiText(title), target: self, action: #selector(settingsControlChanged))
         button.state = settings.bool(key) ? .on : .off
+        button.font = NSFont.systemFont(ofSize: 13)
+        button.alignment = .left
+        button.cell?.wraps = true
+        button.cell?.usesSingleLineMode = false
+        button.cell?.lineBreakMode = .byWordWrapping
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .vertical)
         button.translatesAutoresizingMaskIntoConstraints = false
         checks[key] = button
         return button
@@ -3630,6 +4462,8 @@ exit "${status}"
         do {
             let previousPreference = settings["MOONLIGHT_COMPANION_LANGUAGE"]
             let previousLanguage = activeUILanguage
+            let previousLoginStartup = settings.bool("MOONLIGHT_COMPANION_START_AT_LOGIN")
+            let previousWindowsReceiveDirectory = settings["MOONLIGHT_TRANSFER_WINDOWS_DIR"]
             settings = collectSettings()
             activeUILanguage = resolvedUILanguage(settings["MOONLIGHT_COMPANION_LANGUAGE"])
             let languageChanged = previousPreference != settings["MOONLIGHT_COMPANION_LANGUAGE"] ||
@@ -3641,7 +4475,12 @@ exit "${status}"
             }
             applyDockVisibility()
             updateStatusItem()
-            updateLoginItem()
+            if previousLoginStartup != settings.bool("MOONLIGHT_COMPANION_START_AT_LOGIN") {
+                updateLoginItem()
+            }
+            if previousWindowsReceiveDirectory != settings["MOONLIGHT_TRANSFER_WINDOWS_DIR"] {
+                refreshWindowsAgentSettings()
+            }
             updateDropOverlayMonitor()
             if languageChanged {
                 rebuildLocalizedInterface()
@@ -3655,7 +4494,48 @@ exit "${status}"
         }
     }
 
+    private func refreshWindowsAgentSettings() {
+        guard windowsAgentRefreshProcess == nil else { return }
+        let scriptURL = resourceURL.appendingPathComponent("mac/deploy-windows-agent.sh")
+        guard FileManager.default.isExecutableFile(atPath: scriptURL.path) else {
+            appendAppLog("error", "Windows receive directory changed, but the Windows agent deploy script is missing.")
+            return
+        }
+        let task = Process()
+        let pipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = [scriptURL.path]
+        task.currentDirectoryURL = resourceURL
+        task.standardOutput = pipe
+        task.standardError = pipe
+        var environment = ProcessInfo.processInfo.environment
+        environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
+        applySelectedHostEnvironment(to: &environment)
+        task.environment = environment
+        task.terminationHandler = { [weak self] task in
+            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                guard let self, self.windowsAgentRefreshProcess === task else { return }
+                self.windowsAgentRefreshProcess = nil
+                if task.terminationStatus == 0 {
+                    self.appendAppLog("transfer", "Windows receive directory updated and agent restarted: \(self.settings["MOONLIGHT_TRANSFER_WINDOWS_DIR"]).")
+                } else {
+                    self.appendAppLog("error", "Could not update Windows receive directory: \(output.isEmpty ? "deploy exited with status \\(task.terminationStatus)" : output)")
+                }
+            }
+        }
+        do {
+            try task.run()
+            windowsAgentRefreshProcess = task
+            appendAppLog("transfer", "Updating Windows receive directory in the agent.")
+        } catch {
+            appendAppLog("error", "Could not start Windows agent refresh: \(error.localizedDescription)")
+        }
+    }
+
     @objc private func startMoonlight() {
+        guard !isBusy, !isLaunchingMoonlight else { return }
         if let address = selectedHostAddress() {
             settings["MOONLIGHT_LAST_HOST"] = address
         }
@@ -3671,6 +4551,9 @@ exit "${status}"
         }
 
         output = Data()
+        isLaunchingMoonlight = true
+        isCancellingMoonlightLaunch = false
+        rebuildStatusMenu()
         setBusy(true, status: "Starting", detail: "Starting clipboard sync, keyboard helper, and Moonlight.")
 
         let task = Process()
@@ -3684,6 +4567,9 @@ exit "${status}"
         environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
         environment["MOONLIGHT_COMPANION_TARGET_HOST"] = settings["MOONLIGHT_HOST"]
         environment["MOONLIGHT_COMPANION_STREAM_HOST"] = settings["MOONLIGHT_HOST"]
+        // The app monitor owns auxiliary service startup. Do not start a second
+        // copy from the shell when the first real stream notification arrives.
+        environment["MOONLIGHT_COMPANION_DEFER_SERVICES"] = "yes"
         if let host = hosts.first(where: { CompanionHostRecord.normalizedAddress($0.address) == CompanionHostRecord.normalizedAddress(settings["MOONLIGHT_HOST"]) }) {
             applyHostEnvironment(host, to: &environment)
             try? MoonlightHostDiscovery.saveHosts(hosts)
@@ -3705,15 +4591,24 @@ exit "${status}"
             DispatchQueue.main.async {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 self?.process = nil
+                self?.isLaunchingMoonlight = false
+                self?.isCancellingMoonlightLaunch = false
+                self?.rebuildStatusMenu()
                 if task.terminationStatus == 0 {
                     self?.setBusy(false, status: "Moonlight Not Streaming", detail: "Moonlight launched with saved settings.")
                     if let self {
-                        self.updateMoonlightStatusDisplay(self.currentMoonlightConnection(), initial: false)
+                        let connection = self.currentMoonlightConnection()
+                        self.updateMoonlightStatusDisplay(connection, initial: false)
+                        if case .streamingHost(let host) = connection {
+                            self.startAutomaticServicesIfNeeded(targetHost: host)
+                        }
                     }
+                } else if task.terminationStatus == 130 {
+                    self?.setBusy(false, status: "Cancelled", detail: "Moonlight was asked to quit.", startQueuedDropsWhenIdle: false)
                 } else {
                     self?.clearQueuedFileDrops()
-                    self?.setBusy(false, status: "Failed", detail: "Launcher exited with status \(task.terminationStatus).", startQueuedDropsWhenIdle: false)
-                    self?.showFailure("Launcher exited with status \(task.terminationStatus).")
+                    self?.setBusy(false, status: "Failed", detail: "Moonlight connection failed. See Live Logs for details.", startQueuedDropsWhenIdle: false)
+                    self?.showFailure("Moonlight connection failed. See Live Logs for details.")
                 }
             }
         }
@@ -3722,6 +4617,7 @@ exit "${status}"
             try task.run()
             process = task
         } catch {
+            isLaunchingMoonlight = false
             fail(error.localizedDescription)
         }
     }
@@ -3736,6 +4632,15 @@ exit "${status}"
         showPendingMacFileClipboardFailureWhenIdle: Bool = true,
         showPendingWindowsFileClipboardFailureWhenIdle: Bool = true
     ) {
+        let logDetail = "\(status): \(detail)"
+        if logDetail != lastLoggedStatusDetail {
+            lastLoggedStatusDetail = logDetail
+            let category = logDetail.localizedCaseInsensitiveContains("file") ||
+                logDetail.localizedCaseInsensitiveContains("transfer") ||
+                logDetail.localizedCaseInsensitiveContains("Windows receive")
+                ? "transfer" : "app"
+            appendAppLog(category, logDetail)
+        }
         isBusy = busy
         progressIndicator.isHidden = !busy
         if busy {
@@ -4447,6 +5352,7 @@ exit "${status}"
 
         statusLabel.stringValue = uiText(status)
         detailLabel.stringValue = uiText(message)
+        appendAppLog("transfer", "\(status): \(message)")
     }
 
     private func filteredTransferOutputText() -> String? {
@@ -4609,6 +5515,13 @@ exit "${status}"
     }
 
     @objc private func stopMoonlight() {
+        if isLaunchingMoonlight {
+            isCancellingMoonlightLaunch = true
+            process?.terminate()
+            updateMoonlightActionButtons()
+            return
+        }
+        guard moonlightStopProcess == nil else { return }
         let launcherURL = resourceURL.appendingPathComponent("mac/moonlight-companion-launch.sh")
         guard FileManager.default.isExecutableFile(atPath: launcherURL.path) else {
             fail("Launcher is missing or not executable: \(launcherURL.path)")
@@ -4616,17 +5529,33 @@ exit "${status}"
         }
 
         let task = Process()
+        let output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
         task.arguments = [launcherURL.path, "stop-moonlight"]
+        task.standardOutput = output
+        task.standardError = output
         var environment = ProcessInfo.processInfo.environment
         environment["MOONLIGHT_COMPANION_CONFIG"] = SettingsFile.userURL.path
         task.environment = environment
+        task.terminationHandler = { [weak self] task in
+            let detail = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                guard let self, self.moonlightStopProcess === task else { return }
+                self.moonlightStopProcess = nil
+                self.refreshMoonlightStatus(initial: false)
+                if task.terminationStatus != 0 {
+                    self.fail(detail.isEmpty ? "Moonlight stop exited with status \(task.terminationStatus)." : detail)
+                }
+            }
+        }
+        moonlightStopProcess = task
+        updateMoonlightActionButtons()
         do {
             try task.run()
-            task.waitUntilExit()
-            statusLabel.stringValue = uiText(task.terminationStatus == 0 ? "Moonlight Stopped" : "Stop Failed")
-            detailLabel.stringValue = uiText(task.terminationStatus == 0 ? "Moonlight was asked to quit." : "Moonlight stop exited with status \(task.terminationStatus).")
         } catch {
+            moonlightStopProcess = nil
+            updateMoonlightActionButtons()
             fail(error.localizedDescription)
         }
     }
@@ -4678,12 +5607,27 @@ exit "${status}"
         content.translatesAutoresizingMaskIntoConstraints = false
         let openDirectoryButton = NSButton(title: uiText("Open Log Directory"), target: self, action: #selector(openLogDirectory))
         openDirectoryButton.translatesAutoresizingMaskIntoConstraints = false
+        let searchField = NSSearchField()
+        searchField.placeholderString = uiText("Search logs")
+        searchField.target = self
+        searchField.action = #selector(liveLogFilterChanged)
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        let filterPopup = NSPopUpButton()
+        filterPopup.addItems(withTitles: ["All", "Errors", "Transfers", "Clipboard", "Services"].map(uiText))
+        filterPopup.target = self
+        filterPopup.action = #selector(liveLogFilterChanged)
+        filterPopup.translatesAutoresizingMaskIntoConstraints = false
+        let filterRow = NSStackView(views: [searchField, filterPopup])
+        filterRow.orientation = .horizontal
+        filterRow.alignment = .centerY
+        filterRow.spacing = 8
+        filterRow.translatesAutoresizingMaskIntoConstraints = false
         let commandField = NSTextField()
-        commandField.placeholderString = "Enter command, e.g. status or start HOST"
+        commandField.placeholderString = uiText("Enter command, e.g. status or start HOST")
         commandField.translatesAutoresizingMaskIntoConstraints = false
         commandField.target = self
         commandField.action = #selector(runConsoleCommand)
-        let runCommandButton = NSButton(title: "Run", target: self, action: #selector(runConsoleCommand))
+        let runCommandButton = NSButton(title: uiText("Run"), target: self, action: #selector(runConsoleCommand))
         runCommandButton.translatesAutoresizingMaskIntoConstraints = false
         let commandRow = NSStackView(views: [commandField, runCommandButton])
         commandRow.orientation = .horizontal
@@ -4691,6 +5635,7 @@ exit "${status}"
         commandRow.spacing = 8
         commandRow.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(openDirectoryButton)
+        content.addSubview(filterRow)
         content.addSubview(scrollView)
         content.addSubview(commandRow)
         panel.contentView = content
@@ -4699,7 +5644,11 @@ exit "${status}"
             scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             openDirectoryButton.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             openDirectoryButton.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
-            openDirectoryButton.bottomAnchor.constraint(equalTo: scrollView.topAnchor, constant: -8),
+            filterRow.leadingAnchor.constraint(equalTo: openDirectoryButton.trailingAnchor, constant: 12),
+            filterRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            filterRow.centerYAnchor.constraint(equalTo: openDirectoryButton.centerYAnchor),
+            filterPopup.widthAnchor.constraint(equalToConstant: 132),
+            filterRow.bottomAnchor.constraint(equalTo: scrollView.topAnchor, constant: -8),
             scrollView.topAnchor.constraint(greaterThanOrEqualTo: content.topAnchor, constant: 40),
             scrollView.bottomAnchor.constraint(equalTo: commandRow.topAnchor, constant: -8),
             commandRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
@@ -4710,8 +5659,15 @@ exit "${status}"
 
         liveLogWindow = panel
         liveLogTextView = textView
+        liveLogSearchField = searchField
+        liveLogFilterPopup = filterPopup
         commandInputField = commandField
         liveLogOffsets.removeAll()
+        liveLogFileIdentities.removeAll()
+        liveLogLineBuffers.removeAll()
+        liveLogEntries.removeAll()
+        liveLogSequence = 0
+        liveLogLastTimestampBySource.removeAll()
         panel.center()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -4731,8 +5687,82 @@ exit "${status}"
         field.stringValue = ""
         let arguments = commandArguments(from: input)
         let result = executeCommand(arguments)
-        liveLogTextView?.textStorage?.append(NSAttributedString(string: "\n[command] $ \(input)\n\(result)\n"))
-        liveLogTextView?.scrollToEndOfDocument(nil)
+        appendLiveLog(source: "command", text: "$ \(input)\n\(result)")
+    }
+
+    @objc private func liveLogFilterChanged() {
+        renderLiveLogs()
+    }
+
+    private func appendLiveLog(source: String, text: String) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for line in lines where !line.isEmpty {
+            let timestamp: String
+            let normalizedLine: String
+            if let existing = Self.liveLogTimestampKey(in: line) {
+                timestamp = existing
+                normalizedLine = line
+            } else {
+                timestamp = Self.liveLogTimestampKey(in: ISO8601DateFormatter().string(from: Date())) ?? ""
+                normalizedLine = "\(timestamp) \(line)"
+            }
+            if !timestamp.isEmpty {
+                liveLogLastTimestampBySource[source] = timestamp
+            }
+            liveLogSequence &+= 1
+            liveLogEntries.append(LiveLogEntry(
+                source: source,
+                line: "[\(source)] \(normalizedLine)",
+                timestampKey: liveLogLastTimestampBySource[source],
+                sequence: liveLogSequence
+            ))
+        }
+        renderLiveLogs()
+    }
+
+    private static func liveLogTimestampKey(in line: String) -> String? {
+        let pattern = #"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"#
+        guard let range = line.range(of: pattern, options: .regularExpression) else { return nil }
+        return String(line[range]).replacingOccurrences(of: "T", with: " ")
+    }
+
+    private func renderLiveLogs() {
+        guard let textView = liveLogTextView else { return }
+        let wasAtBottom = textView.enclosingScrollView.map { $0.contentView.bounds.maxY >= textView.frame.height - 4 } ?? false
+        let query = liveLogSearchField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let selectedFilter = liveLogFilterPopup?.titleOfSelectedItem ?? "All"
+        let filterTitle = ["All", "Errors", "Transfers", "Clipboard", "Services"].first { uiText($0) == selectedFilter } ?? "All"
+        let filtered = liveLogEntries.filter { entry in
+            let combined = entry.line
+            guard query.isEmpty || combined.localizedCaseInsensitiveContains(query) else { return false }
+            switch filterTitle {
+            case "Errors":
+                return combined.range(of: "error|failed|failure|unavailable|could not|cannot|timeout", options: .regularExpression.union(.caseInsensitive)) != nil
+            case "Transfers":
+                return combined.localizedCaseInsensitiveContains("transfer") || combined.localizedCaseInsensitiveContains("file") || combined.localizedCaseInsensitiveContains("drop")
+            case "Clipboard":
+                return combined.localizedCaseInsensitiveContains("clipboard") || combined.localizedCaseInsensitiveContains("pasteboard")
+            case "Services":
+                return combined.localizedCaseInsensitiveContains("service") || combined.localizedCaseInsensitiveContains("agent") || combined.localizedCaseInsensitiveContains("tunnel")
+            default:
+                return true
+            }
+        }
+        let sorted = filtered.sorted { left, right in
+            switch (left.timestampKey, right.timestampKey) {
+            case let (leftTime?, rightTime?) where leftTime != rightTime:
+                return leftTime < rightTime
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                return left.sequence < right.sequence
+            }
+        }
+        let rendered = sorted.map(\.line).joined(separator: "\n")
+        textView.string = rendered
+        if wasAtBottom { textView.scrollToEndOfDocument(nil) }
     }
 
     private func commandArguments(from input: String) -> [String] {
@@ -4769,27 +5799,24 @@ exit "${status}"
     }
 
     private func liveLogURLs() -> [URL] {
-        let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs")
-        return [
-            "moonlight-companion-launch.log",
-            "moonlight-clipboard-sync.log",
-            "moonlight-clipboard-sync.out.log",
-            "moonlight-clipboard-sync.err.log",
-            "moonlight-clipboard-tcp.out.log",
-            "moonlight-clipboard-tcp.err.log",
-            "moonlight-clipboard-tunnel.out.log",
-            "moonlight-clipboard-tunnel.err.log",
-            "moonlight-capslock-hangul.log",
-            "moonlight-capslock-hangul.out.log",
-            "moonlight-capslock-tunnel.out.log",
-            "moonlight-capslock-tunnel.err.log"
-        ].map { logDirectory.appendingPathComponent($0) }
+        let logDirectory = companionLogDirectory
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: logDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return contents.filter { url in
+            let name = url.lastPathComponent
+            guard name.hasPrefix("moonlight-"), name.contains(".log") else { return false }
+            return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     @objc private func openLogDirectory() {
-        let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs")
+        let logDirectory = companionLogDirectory
+        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(logDirectory)
     }
 
@@ -4803,8 +5830,10 @@ exit "${status}"
                 continue
             }
 
+            let identity = "\(attributes[.systemNumber] ?? 0):\(attributes[.systemFileNumber] ?? 0)"
             var offset = liveLogOffsets[url] ?? 0
-            if size < offset { offset = 0 }
+            if liveLogFileIdentities[url] != identity || size < offset { offset = 0 }
+            liveLogFileIdentities[url] = identity
             guard size > offset else {
                 liveLogOffsets[url] = offset
                 continue
@@ -4825,12 +5854,18 @@ exit "${status}"
                 } ?? false
                 let selectedRange = textView.selectedRange()
                 let hadSelection = selectedRange.length > 0
-                let prefix = "[\(url.lastPathComponent)] "
-                let message = String(decoding: data, as: UTF8.self)
-                let lines = message.split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { prefix + $0 }
-                    .joined(separator: "\n")
-                textView.textStorage?.append(NSAttributedString(string: lines))
+                var buffered = liveLogLineBuffers[url] ?? ""
+                buffered.append(String(decoding: data, as: UTF8.self))
+                let components = buffered.components(separatedBy: "\n")
+                let hasFinalNewline = buffered.hasSuffix("\n")
+                let completeCount = max(0, components.count - 1)
+                if completeCount > 0 {
+                    appendLiveLog(
+                        source: url.lastPathComponent,
+                        text: components.prefix(completeCount).joined(separator: "\n")
+                    )
+                }
+                liveLogLineBuffers[url] = hasFinalNewline ? "" : (components.last ?? "")
                 if hadSelection {
                     let maxLocation = textView.string.utf16.count
                     let restoredLength = min(selectedRange.length, max(0, maxLocation - selectedRange.location))
@@ -5574,34 +6609,41 @@ exit "${status}"
             return false
         }
 
+        let dragPasteboard = NSPasteboard(name: .drag)
+        let currentPasteboardChangeCount = dragPasteboard.changeCount
         guard (NSEvent.pressedMouseButtons & 1) == 1,
               let moonlightFrame = moonlightWindowFrame() else {
+            dropOverlayLastIdlePasteboardChangeCount = currentPasteboardChangeCount
             resetDropOverlayDragTracking()
             return false
         }
 
         let mouseLocation = NSEvent.mouseLocation
         let frontmostName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-        let hasFileDrag = FileDropReader.hasFileDropContent(from: NSPasteboard(name: .drag))
         let now = Date()
+        let mouseIsOverMoonlight = mouseIsOverUnobscuredMoonlightWindow(
+            at: mouseLocation,
+            fallbackFrame: moonlightFrame
+        )
 
         if dropOverlayDragCaptured {
-            if hasFileDrag {
+            let hasCurrentFileDrag = dropOverlayDragPasteboardChangeCount.map {
+                FileDropReader.hasNewFileDropContent(from: dragPasteboard, since: $0)
+            } ?? false
+            if hasCurrentFileDrag {
                 dropOverlayLastFileDragAt = now
             }
-            return hasFileDrag || now.timeIntervalSince(dropOverlayLastFileDragAt) <= dropOverlayFileDragGraceInterval
+            return mouseIsOverMoonlight &&
+                (hasCurrentFileDrag || now.timeIntervalSince(dropOverlayLastFileDragAt) <= dropOverlayFileDragGraceInterval)
         }
 
         if dropOverlayMouseDownLocation == nil {
             dropOverlayMouseDownLocation = mouseLocation
-            dropOverlayLastDragLocation = mouseLocation
+            dropOverlayDragPasteboardChangeCount = dropOverlayLastIdlePasteboardChangeCount ?? currentPasteboardChangeCount
             dropOverlayMouseDownFrontmostName = frontmostName
             dropOverlayMouseDownAt = now
             return false
         }
-
-        let previousMouseLocation = dropOverlayLastDragLocation ?? dropOverlayMouseDownLocation ?? mouseLocation
-        dropOverlayLastDragLocation = mouseLocation
 
         if dropOverlayMouseDownFrontmostName == "Moonlight" || dropOverlayMouseDownFrontmostName == "Moonlight Companion" {
             return false
@@ -5613,23 +6655,14 @@ exit "${status}"
             return false
         }
 
-        let activationFrame = moonlightFrame.insetBy(
-            dx: -dropOverlayActivationMargin,
-            dy: -dropOverlayActivationMargin
-        )
-        if dragPathHitsDropActivationFrame(
-            from: previousMouseLocation,
-            to: mouseLocation,
-            activationFrame: activationFrame
-        ) {
-            dropOverlayRayHitUntil = now.addingTimeInterval(dropOverlayRayHitLatchInterval)
-        }
-
-        guard now <= dropOverlayRayHitUntil else {
+        guard mouseIsOverMoonlight else {
             return false
         }
 
-        if hasFileDrag {
+        let hasCurrentFileDrag = dropOverlayDragPasteboardChangeCount.map {
+            FileDropReader.hasNewFileDropContent(from: dragPasteboard, since: $0)
+        } ?? false
+        if hasCurrentFileDrag {
             dropOverlayDragCaptured = true
             dropOverlayLastFileDragAt = now
             return true
@@ -5639,76 +6672,11 @@ exit "${status}"
 
     private func resetDropOverlayDragTracking() {
         dropOverlayMouseDownLocation = nil
-        dropOverlayLastDragLocation = nil
+        dropOverlayDragPasteboardChangeCount = nil
         dropOverlayMouseDownFrontmostName = ""
         dropOverlayMouseDownAt = .distantPast
         dropOverlayDragCaptured = false
-        dropOverlayRayHitUntil = .distantPast
         dropOverlayLastFileDragAt = .distantPast
-    }
-
-    private func dragPathHitsDropActivationFrame(
-        from start: NSPoint,
-        to end: NSPoint,
-        activationFrame: NSRect
-    ) -> Bool {
-        if activationFrame.contains(start) || activationFrame.contains(end) {
-            return true
-        }
-        return lineSegment(from: start, to: end, intersects: activationFrame)
-    }
-
-    private func lineSegment(from start: NSPoint, to end: NSPoint, intersects rect: NSRect) -> Bool {
-        let bottomLeft = NSPoint(x: rect.minX, y: rect.minY)
-        let bottomRight = NSPoint(x: rect.maxX, y: rect.minY)
-        let topRight = NSPoint(x: rect.maxX, y: rect.maxY)
-        let topLeft = NSPoint(x: rect.minX, y: rect.maxY)
-        let edges = [
-            (bottomLeft, bottomRight),
-            (bottomRight, topRight),
-            (topRight, topLeft),
-            (topLeft, bottomLeft)
-        ]
-        return edges.contains { edge in
-            lineSegmentsIntersect(start, end, edge.0, edge.1)
-        }
-    }
-
-    private func lineSegmentsIntersect(_ a: NSPoint, _ b: NSPoint, _ c: NSPoint, _ d: NSPoint) -> Bool {
-        let r = NSPoint(x: b.x - a.x, y: b.y - a.y)
-        let s = NSPoint(x: d.x - c.x, y: d.y - c.y)
-        let cMinusA = NSPoint(x: c.x - a.x, y: c.y - a.y)
-        let denominator = cross(r, s)
-        let epsilon: CGFloat = 0.0001
-
-        if abs(denominator) < epsilon {
-            return point(a, isOnSegmentFrom: c, to: d)
-                || point(b, isOnSegmentFrom: c, to: d)
-                || point(c, isOnSegmentFrom: a, to: b)
-                || point(d, isOnSegmentFrom: a, to: b)
-        }
-
-        let t = cross(cMinusA, s) / denominator
-        let u = cross(cMinusA, r) / denominator
-        return t >= -epsilon && t <= 1 + epsilon && u >= -epsilon && u <= 1 + epsilon
-    }
-
-    private func point(_ point: NSPoint, isOnSegmentFrom start: NSPoint, to end: NSPoint) -> Bool {
-        let epsilon: CGFloat = 0.0001
-        let pointVector = NSPoint(x: point.x - start.x, y: point.y - start.y)
-        let segmentVector = NSPoint(x: end.x - start.x, y: end.y - start.y)
-        let segmentCross = cross(pointVector, segmentVector)
-        guard abs(segmentCross) < epsilon else {
-            return false
-        }
-        return point.x >= min(start.x, end.x) - epsilon
-            && point.x <= max(start.x, end.x) + epsilon
-            && point.y >= min(start.y, end.y) - epsilon
-            && point.y <= max(start.y, end.y) + epsilon
-    }
-
-    private func cross(_ first: NSPoint, _ second: NSPoint) -> CGFloat {
-        first.x * second.y - first.y * second.x
     }
 
     private func distance(from start: NSPoint, to end: NSPoint) -> CGFloat {
@@ -5752,11 +6720,14 @@ exit "${status}"
         }
 
         positionDropOverlay(frame: moonlightFrame)
-        dropOverlayWindow?.level = manual ? .statusBar : .floating
+        dropOverlayWindow?.level = manual ? .statusBar : .normal
         if manual {
             dropOverlayWindow?.orderFrontRegardless()
+        } else if let moonlightWindowNumber = moonlightWindowNumber() {
+            dropOverlayWindow?.order(.above, relativeTo: moonlightWindowNumber)
         } else {
-            dropOverlayWindow?.orderFront(nil)
+            dropOverlayWindow?.orderOut(nil)
+            return
         }
         dropOverlayButton.title = uiText("Hide Moonlight Drop Overlay")
     }
@@ -5843,6 +6814,10 @@ exit "${status}"
             liveLogTextView = nil
             commandInputField = nil
             liveLogOffsets.removeAll()
+            liveLogFileIdentities.removeAll()
+            liveLogLineBuffers.removeAll()
+            liveLogEntries.removeAll()
+            liveLogLastTimestampBySource.removeAll()
             liveLogTimer?.invalidate()
             liveLogTimer = nil
         }
@@ -5876,6 +6851,70 @@ exit "${status}"
 
     private func moonlightWindowFrame() -> NSRect? {
         moonlightWindowFrameFromCoreGraphics() ?? moonlightWindowFrameFromSystemEvents()
+    }
+
+    private func moonlightWindowNumber() -> Int? {
+        guard let windowInfo = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+        let moonlightPIDs = Set(moonlightApplications().map(\.processIdentifier))
+        for info in windowInfo {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
+                  moonlightPIDs.contains(ownerPID),
+                  (info[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  let windowNumber = info[kCGWindowNumber as String] as? Int else {
+                continue
+            }
+            return windowNumber
+        }
+        return nil
+    }
+
+    private func mouseIsOverUnobscuredMoonlightWindow(at point: NSPoint, fallbackFrame: NSRect) -> Bool {
+        guard fallbackFrame.contains(point),
+              let windowInfo = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements],
+                  kCGNullWindowID
+              ) as? [[String: Any]] else {
+            return false
+        }
+
+        let moonlightPIDs = Set(moonlightApplications().map(\.processIdentifier))
+        let overlayWindowNumber = dropOverlayWindow?.windowNumber
+
+        // CGWindowListCopyWindowInfo is ordered from front to back. The first
+        // visible window containing the pointer is therefore the one that can
+        // actually receive the drag at that location.
+        for info in windowInfo {
+            guard (info[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let boundsValue = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsValue),
+                  let frame = appKitFrameFromTopLeftFrame(
+                      x: Double(bounds.origin.x),
+                      y: Double(bounds.origin.y),
+                      width: Double(bounds.width),
+                      height: Double(bounds.height)
+                  ),
+                  frame.contains(point) else {
+                continue
+            }
+
+            if let overlayWindowNumber,
+               (info[kCGWindowNumber as String] as? Int) == overlayWindowNumber {
+                return true
+            }
+
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t else {
+                return false
+            }
+            return moonlightPIDs.contains(ownerPID)
+        }
+
+        return false
     }
 
     private func moonlightWindowFrameFromCoreGraphics() -> NSRect? {
@@ -6617,6 +7656,10 @@ enum FileDropReader {
         return !filePromiseReceivers(from: pasteboard).isEmpty
     }
 
+    static func hasNewFileDropContent(from pasteboard: NSPasteboard, since changeCount: Int) -> Bool {
+        pasteboard.changeCount != changeCount && hasFileDropContent(from: pasteboard)
+    }
+
     static func filePromiseReceivers(from sender: NSDraggingInfo) -> [NSFilePromiseReceiver] {
         filePromiseReceivers(from: sender.draggingPasteboard)
     }
@@ -6980,6 +8023,23 @@ private func runFileDropReaderSelfTest() -> Int32 {
         try expect(paths(from: legacyPasteboard) == [first.path, second.path], "legacy filename pasteboard list was not deduplicated")
         legacyPasteboard.releaseGlobally()
 
+        let staleFileDragPasteboard = withPasteboard { pasteboard in
+            pasteboard.setPropertyList([first.path], forType: FileDropReader.filenamesPasteboardType)
+        }
+        let previousDragChangeCount = staleFileDragPasteboard.changeCount
+        try expect(FileDropReader.hasFileDropContent(from: staleFileDragPasteboard), "file content fixture was not recognized")
+        try expect(
+            !FileDropReader.hasNewFileDropContent(from: staleFileDragPasteboard, since: previousDragChangeCount),
+            "stale drag pasteboard content was treated as a new drag"
+        )
+        staleFileDragPasteboard.clearContents()
+        staleFileDragPasteboard.setPropertyList([second.path], forType: FileDropReader.filenamesPasteboardType)
+        try expect(
+            FileDropReader.hasNewFileDropContent(from: staleFileDragPasteboard, since: previousDragChangeCount),
+            "new file drag pasteboard content was not recognized"
+        )
+        staleFileDragPasteboard.releaseGlobally()
+
         let mixedTextPasteboard = withPasteboard { pasteboard in
             pasteboard.setString("\(first.absoluteString)\nhttps://example.invalid/not-a-file", forType: .string)
         }
@@ -7010,9 +8070,6 @@ private func runFileDropReaderSelfTest() -> Int32 {
     }
 }
 
-if CommandLine.arguments.contains("--self-test-file-drop-reader") {
-    exit(runFileDropReaderSelfTest())
-}
 
 private func runWindowsReceiveSummarySelfTest() -> Int32 {
     func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -7248,9 +8305,6 @@ private func runWindowsReceiveSummarySelfTest() -> Int32 {
     }
 }
 
-if CommandLine.arguments.contains("--self-test-windows-receive-summary") {
-    exit(runWindowsReceiveSummarySelfTest())
-}
 
 private func runMacReceiveAvailabilitySelfTest() -> Int32 {
     func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -7377,11 +8431,91 @@ private func runMacReceiveAvailabilitySelfTest() -> Int32 {
     }
 }
 
-if CommandLine.arguments.contains("--self-test-mac-receive-availability") {
-    exit(runMacReceiveAvailabilitySelfTest())
+
+private func runMoonlightStreamProbeSelfTest() -> Int32 {
+    let activeLog = """
+    00:00:04 - Qt Info: Executing request: "https://192.168.100.100:47984/resume?appid=1"
+    00:00:04 - Qt Info: Launch response: "<root status_code=\"200\">"
+    00:00:04 - SDL Info (0): Starting video stream...
+    00:00:04 - SDL Info (0): Starting input stream...
+    00:00:04 - SDL Info (0): done
+    """
+    let stoppedLog = activeLog + "\n00:10:00 - SDL Info (0): Quit event received\n"
+    let launchLog = "00:00:04 - Qt Info: Executing request: \"https://[2409:8a38::100]:47984/launch?appid=1\"\n00:00:05 - SDL Info (0): Starting video stream...\n00:00:05 - SDL Info (0): Starting input stream...\n00:00:05 - SDL Info (0): done\n"
+
+    let active = MoonlightStreamProbe.parse(log: activeLog)
+    let stopped = MoonlightStreamProbe.parse(log: stoppedLog)
+    let launched = MoonlightStreamProbe.parse(log: launchLog)
+    guard active == MoonlightStreamProbe(isStreaming: true, host: "192.168.100.100"),
+          stopped == MoonlightStreamProbe(isStreaming: false, host: nil),
+          launched == MoonlightStreamProbe(isStreaming: true, host: "2409:8a38::100") else {
+        fputs("active=\(active), stopped=\(stopped), launched=\(launched)\n", stderr)
+        fputs("moonlight-stream-probe self-test failed\n", stderr)
+        return 1
+    }
+
+    print("moonlight-stream-probe self-test ok")
+    return 0
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+
+private func runLoginItemSelfTest() -> Int32 {
+    let fileManager = FileManager.default
+    let directory = fileManager.temporaryDirectory.appendingPathComponent("companion-login-item-\(UUID().uuidString)")
+    defer { try? fileManager.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("LaunchAgents/test.plist")
+    let plist: [String: Any] = [
+        "Label": "com.lunamana.moonlight-companion",
+        "ProgramArguments": ["/Applications/Moonlight Companion.app/Contents/MacOS/Moonlight Companion", "--login-launch"],
+        "RunAtLoad": true
+    ]
+    func expect(_ condition: Bool, _ message: String) throws {
+        if !condition {
+            throw NSError(domain: "LoginItemSelfTest", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+    }
+    do {
+        try expect(try writeLoginAgentIfChanged(plist, to: url), "initial login item was not created")
+        // Binary and XML property lists with the same values must be treated
+        // alike; byte comparison alone can rewrite a valid registration.
+        let binary = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+        try binary.write(to: url)
+        try fileManager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: url.path)
+        let before = try fileManager.attributesOfItem(atPath: url.path)
+        for _ in 0..<5 {
+            try expect(try !writeLoginAgentIfChanged(plist, to: url), "unchanged login item was rewritten")
+        }
+        let after = try fileManager.attributesOfItem(atPath: url.path)
+        try expect(try Data(contentsOf: url) == binary, "unchanged login item contents were replaced")
+        try expect(before[.modificationDate] as? Date == after[.modificationDate] as? Date, "unchanged login item timestamp changed")
+        try expect(before[.systemFileNumber] as? NSNumber == after[.systemFileNumber] as? NSNumber, "unchanged login item inode changed")
+        var changed = plist
+        changed["ProgramArguments"] = ["/Applications/New Location/Moonlight Companion", "--login-launch"]
+        try expect(try writeLoginAgentIfChanged(changed, to: url), "changed executable was not saved")
+        try expect(try !writeLoginAgentIfChanged(changed, to: url), "updated login item was rewritten")
+        try Data("invalid plist".utf8).write(to: url)
+        try expect(try writeLoginAgentIfChanged(plist, to: url), "invalid login item was not repaired")
+        print("login-item self-test ok")
+        return 0
+    } catch {
+        fputs("login-item self-test failed: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+}
+
+
+@main
+private enum MoonlightCompanionMain {
+    static func main() {
+        if CommandLine.arguments.contains("--self-test-file-drop-reader") { exit(runFileDropReaderSelfTest()) }
+        if CommandLine.arguments.contains("--self-test-windows-receive-summary") { exit(runWindowsReceiveSummarySelfTest()) }
+        if CommandLine.arguments.contains("--self-test-mac-receive-availability") { exit(runMacReceiveAvailabilitySelfTest()) }
+        if CommandLine.arguments.contains("--self-test-moonlight-stream-probe") { exit(runMoonlightStreamProbeSelfTest()) }
+        if CommandLine.arguments.contains("--self-test-login-item") { exit(runLoginItemSelfTest()) }
+        if CommandLine.arguments.contains("--self-test-system-ssh-config") { exit(SystemSSHConfiguration.selfTest()) }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

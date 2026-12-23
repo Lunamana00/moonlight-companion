@@ -10,6 +10,9 @@ if [[ -f "$config" ]]; then
   source "$config"
 fi
 
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
+
 normalize_yes_no() {
   case "${1:-}" in
     1|[Yy]|[Yy][Ee][Ss]|[Tt][Rr][Uu][Ee]|[Oo][Nn]) printf 'yes\n' ;;
@@ -32,7 +35,7 @@ caps_app_macos="${caps_app_contents}/MacOS"
 caps_helper="${caps_app_macos}/mooncapsync"
 label="com.lunamana.moonlight-capslock-hangul"
 plist="${HOME}/Library/LaunchAgents/${label}.plist"
-log_dir="${HOME}/Library/Logs"
+log_dir="${MOONLIGHT_COMPANION_LOG_DIR:-${HOME}/Library/Logs/Moonlight Companion}"
 caps_tcp_local_port="${MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT:-${MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT:-47321}}"
 
 mkdir -p "$caps_app_macos" "${HOME}/Library/LaunchAgents" "$log_dir"

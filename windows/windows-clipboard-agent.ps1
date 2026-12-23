@@ -4,6 +4,58 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MoonlightForegroundWindow
+{
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    public static uint GetProcessId(IntPtr window)
+    {
+        uint processId;
+        GetWindowThreadProcessId(window, out processId);
+        return processId;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetClassName(IntPtr window, StringBuilder className, int maxCount);
+
+    public static string GetClassNameText(IntPtr window)
+    {
+        var className = new StringBuilder(256);
+        return GetClassName(window, className, className.Capacity) > 0 ? className.ToString() : "";
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
+}
+
+public static class MoonlightKnownFolders
+{
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetKnownFolderPath(ref Guid folderId, uint flags, IntPtr token, out IntPtr path);
+
+    public static string GetDownloadsPath()
+    {
+        var folderId = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+        IntPtr path;
+        var result = SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out path);
+        if (result != 0 || path == IntPtr.Zero) { return ""; }
+        try { return Marshal.PtrToStringUni(path) ?? ""; }
+        finally { Marshal.FreeCoTaskMem(path); }
+    }
+}
+"@ -ErrorAction Stop
+
 $dir = Join-Path $env:USERPROFILE ".moonlight-clipboard-sync"
 $macZip = Join-Path $dir "mac-to-windows.zip"
 $windowsZip = Join-Path $dir "windows-to-mac.zip"
@@ -11,9 +63,12 @@ $windowsTmpZip = Join-Path $dir "windows-to-mac.tmp.zip"
 $macImportState = Join-Path $dir "mac-to-windows-import-state.txt"
 $directClipboardRequest = Join-Path $dir "direct-clipboard-request.txt"
 $directClipboardResponse = Join-Path $dir "direct-clipboard-response.txt"
+$transferDestinationRequest = Join-Path $dir "transfer-destination-request.txt"
+$transferDestinationResponse = Join-Path $dir "transfer-destination-response.txt"
 $windowsFileClipboardFailureState = Join-Path $dir "windows-file-clipboard-failure-state.txt"
 $exportRoot = Join-Path $dir "windows-payloads"
 $importDir = Join-Path $dir "imported-mac-payload"
+$macFileClipboardCacheDir = Join-Path ([System.IO.Path]::GetTempPath()) "MoonlightCompanion\ClipboardCache"
 $normalizedDir = Join-Path $dir "windows-normalized-payload"
 $logFile = Join-Path $dir "windows-agent.log"
 $settingsPath = Join-Path $dir "windows-agent-settings.ps1"
@@ -91,6 +146,31 @@ function Get-ExpandedPathSetting($value, $defaultValue) {
     $raw = $defaultValue
     if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace($value.ToString())) {
         $raw = $value.ToString()
+    }
+    return [Environment]::ExpandEnvironmentVariables($raw)
+}
+
+function Get-WindowsDownloadsDirectory {
+    try {
+        $knownPath = [MoonlightKnownFolders]::GetDownloadsPath()
+        if (-not [string]::IsNullOrWhiteSpace($knownPath)) {
+            return $knownPath
+        }
+    } catch {}
+    return (Join-Path $env:USERPROFILE "Downloads")
+}
+
+function Resolve-TransferDirectorySetting($value, $defaultValue) {
+    $raw = $defaultValue
+    if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace($value.ToString())) {
+        $raw = $value.ToString()
+    }
+    $downloadsPrefix = "%USERPROFILE%\Downloads"
+    if ($raw.StartsWith($downloadsPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $suffix = $raw.Substring($downloadsPrefix.Length).TrimStart('\\', '/')
+        $downloads = Get-WindowsDownloadsDirectory
+        if ([string]::IsNullOrWhiteSpace($suffix)) { return $downloads }
+        return (Join-Path $downloads $suffix)
     }
     return [Environment]::ExpandEnvironmentVariables($raw)
 }
@@ -911,6 +991,37 @@ function Invoke-DirectClipboardRequest {
     Write-AgentLog ("Direct Mac -> Windows clipboard handoff {0} for {1} path(s)" -f $ready, $paths.Count)
 }
 
+function Invoke-TransferDestinationRequest {
+    if (-not (Test-Path -LiteralPath $transferDestinationRequest)) { return }
+
+    $state = Read-KeyValueState $transferDestinationRequest
+    $requestId = [string]$state["id"]
+    if ([string]::IsNullOrWhiteSpace($requestId)) {
+        Remove-Item -LiteralPath $transferDestinationRequest -Force -ErrorAction SilentlyContinue
+        return
+    }
+
+    $mode = [string]$state["mode"]
+    if ($mode -eq "clipboard-cache") {
+        New-Item -ItemType Directory -Force -Path $macFileClipboardCacheDir | Out-Null
+        $destination = $macFileClipboardCacheDir
+        $source = "clipboard-cache"
+    } else {
+        $destinationInfo = Get-TransferDestinationInfo
+        $destination = [string]$destinationInfo.Path
+        $source = [string]$destinationInfo.Source
+    }
+    $lines = @(
+        "id=$requestId",
+        "source=$source",
+        "path_b64=$(ConvertTo-StateBase64 $destination)",
+        "default_path_b64=$(ConvertTo-StateBase64 $script:defaultTransferWindowsDir)"
+    )
+    Write-KeyValueState $transferDestinationResponse $lines
+    Remove-Item -LiteralPath $transferDestinationRequest -Force -ErrorAction SilentlyContinue
+    Write-AgentLog ("Transfer destination request resolved to {0}: {1}" -f $source, $destination)
+}
+
 function Write-MacImportState($manifest, $archiveHash) {
     if ($null -eq $manifest) { return }
 
@@ -932,6 +1043,16 @@ function Write-MacImportState($manifest, $archiveHash) {
         "files=$fileCount",
         "imported_paths=$($paths.Count)"
     )
+
+    $destinationPath = [string]$manifest.destinationPath
+    $destinationSource = [string]$manifest.destinationSource
+    if (-not [string]::IsNullOrWhiteSpace($destinationPath)) {
+        $lines += "destination_path=$destinationPath"
+        $lines += "destination_path_b64=$(ConvertTo-StateBase64 $destinationPath)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($destinationSource)) {
+        $lines += "destination_source=$destinationSource"
+    }
 
     for ($i = 0; $i -lt $paths.Count; $i++) {
         $lines += "imported_path_$($i + 1)=$($paths[$i])"
@@ -1160,6 +1281,16 @@ function Copy-PayloadFilesAtomically($payloadDir, $items, $destDir) {
     }
 }
 
+function Copy-PayloadFilesToClipboardCache($payloadDir, $items) {
+    New-Item -ItemType Directory -Force -Path $macFileClipboardCacheDir -ErrorAction Stop | Out-Null
+    foreach ($item in @(Get-ChildItem -LiteralPath $macFileClipboardCacheDir -Force -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+    }
+    $cacheItem = Get-Item -LiteralPath $macFileClipboardCacheDir -Force -ErrorAction Stop
+    $cacheItem.Attributes = $cacheItem.Attributes -bor [System.IO.FileAttributes]::Hidden
+    return @(Copy-PayloadFilesAtomically $payloadDir $items $macFileClipboardCacheDir)
+}
+
 function Export-FileDropPathsPayload($payloadDir, $fileDropPaths) {
     $fileDropPaths = @($fileDropPaths)
     $filesDir = Join-Path $payloadDir "files"
@@ -1322,13 +1453,56 @@ function Import-ClipboardPayload($payloadDir) {
         }
         "files" {
             $collection = New-Object System.Collections.Specialized.StringCollection
-            $useTransferDir = -not [string]::IsNullOrWhiteSpace($script:transferWindowsDir)
             $targetPaths = @()
-            if ($useTransferDir) {
-                $targetPaths = @(Copy-PayloadFilesAtomically $payloadDir @($manifest.files) $script:transferWindowsDir)
+            $destination = ""
+            $destinationSource = ""
+            $isMacClipboardPayload = [string]$manifest.origin -eq "mac"
+            if ($isMacClipboardPayload) {
+                $destination = $macFileClipboardCacheDir
+                $destinationSource = "clipboard-cache"
+                $targetPaths = @(Copy-PayloadFilesToClipboardCache $payloadDir @($manifest.files))
+                Write-AgentLog ("Mac clipboard files cached for Windows paste: folder={0}; files={1}" -f $destination, ([string]::Join("; ", $targetPaths)))
             } else {
-                foreach ($item in $manifest.files) {
-                    $targetPaths += (Join-Path $payloadDir $item.path)
+                $destinationInfo = Get-TransferDestinationInfo
+                $destination = [string]$destinationInfo.Path
+                $destinationSource = [string]$destinationInfo.Source
+                Write-AgentLog ("Mac drop files destination selected: source={0}; folder={1}" -f $destinationSource, $destination)
+                if (-not [string]::IsNullOrWhiteSpace($destination)) {
+                    try {
+                        $targetPaths = @(Copy-PayloadFilesAtomically $payloadDir @($manifest.files) $destination)
+                    } catch {
+                        $firstError = $_.Exception.Message
+                        $fallbacks = @(
+                            @{ Path = $script:transferWindowsDir; Source = "configured" },
+                            @{ Path = $script:defaultTransferWindowsDir; Source = "default" }
+                        )
+                        $seenFallbacks = @{ (Get-NormalizedClipboardPathKey $destination) = $true }
+                        $copied = $false
+                        foreach ($fallback in $fallbacks) {
+                            $fallbackPath = [string]$fallback.Path
+                            if ([string]::IsNullOrWhiteSpace($fallbackPath)) { continue }
+                            $fallbackKey = Get-NormalizedClipboardPathKey $fallbackPath
+                            if ($seenFallbacks.ContainsKey($fallbackKey)) { continue }
+                            $seenFallbacks[$fallbackKey] = $true
+                            try {
+                                New-Item -ItemType Directory -Force -Path $fallbackPath -ErrorAction Stop | Out-Null
+                                $targetPaths = @(Copy-PayloadFilesAtomically $payloadDir @($manifest.files) $fallbackPath)
+                                $destination = $fallbackPath
+                                $destinationSource = [string]$fallback.Source
+                                Write-AgentLog ("Drop destination fallback selected: source={0}; folder={1}; previous error={2}" -f $destinationSource, $destination, $firstError)
+                                $copied = $true
+                                break
+                            } catch {
+                                Write-AgentLog ("Drop destination fallback failed: source={0}; folder={1}; error={2}" -f $fallback.Source, $fallbackPath, $_.Exception.Message)
+                            }
+                        }
+                        if (-not $copied) { throw $firstError }
+                    }
+                    Write-AgentLog ("Mac drop files saved to {0}: {1}" -f $destination, ([string]::Join("; ", $targetPaths)))
+                } else {
+                    foreach ($item in $manifest.files) {
+                        $targetPaths += (Join-Path $payloadDir $item.path)
+                    }
                 }
             }
             foreach ($targetPath in $targetPaths) {
@@ -1337,6 +1511,8 @@ function Import-ClipboardPayload($payloadDir) {
             [System.Windows.Forms.Clipboard]::SetFileDropList($collection)
             Set-LastMacImportedFileDropPaths @($targetPaths)
             $manifest | Add-Member -NotePropertyName importedPaths -NotePropertyValue $targetPaths -Force
+            $manifest | Add-Member -NotePropertyName destinationPath -NotePropertyValue $destination -Force
+            $manifest | Add-Member -NotePropertyName destinationSource -NotePropertyValue $destinationSource -Force
         }
         default {
             return $null
@@ -1344,6 +1520,81 @@ function Import-ClipboardPayload($payloadDir) {
     }
 
     return $manifest
+}
+
+function Test-DirectoryWritable([string]$path) {
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path -PathType Container)) {
+        return $false
+    }
+    $probe = Join-Path $path (".moonlight-companion-write-test-" + [guid]::NewGuid().ToString("N"))
+    try {
+        $stream = [System.IO.File]::Open($probe, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $stream.Dispose()
+        Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
+function Get-ForegroundExplorerFolder {
+    try {
+        $foreground = [MoonlightForegroundWindow]::GetForegroundWindow()
+        if ($foreground -eq [IntPtr]::Zero) { return "" }
+        if (-not [MoonlightForegroundWindow]::IsWindowVisible($foreground) -or
+            [MoonlightForegroundWindow]::IsIconic($foreground)) {
+            return ""
+        }
+        $processId = [MoonlightForegroundWindow]::GetProcessId($foreground)
+        if ($processId -le 0 -or (Get-Process -Id $processId -ErrorAction Stop).ProcessName -ine "explorer") {
+            return ""
+        }
+        $windowClass = [MoonlightForegroundWindow]::GetClassNameText($foreground)
+        if ($windowClass -notin @("CabinetWClass", "ExploreWClass")) {
+            return ""
+        }
+
+        $shell = New-Object -ComObject Shell.Application
+        foreach ($window in $shell.Windows()) {
+            if ([Int64]$window.HWND -ne $foreground.ToInt64()) { continue }
+            $path = [string]$window.Document.Folder.Self.Path
+            if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Container)) {
+                return (Get-Item -LiteralPath $path -ErrorAction Stop).FullName
+            }
+        }
+    } catch {}
+    return ""
+}
+
+function Get-FileTransferDestination([string]$explorerFolder = (Get-ForegroundExplorerFolder)) {
+    return [string](Get-TransferDestinationInfo -ExplorerFolder $explorerFolder).Path
+}
+
+function Get-TransferDestinationInfo([string]$ExplorerFolder = (Get-ForegroundExplorerFolder)) {
+    if (Test-DirectoryWritable $ExplorerFolder) {
+        return @{ Path = $ExplorerFolder; Source = "explorer" }
+    }
+
+    $candidates = @(
+        @{ Path = $script:transferWindowsDir; Source = "configured" },
+        @{ Path = $script:defaultTransferWindowsDir; Source = "default" }
+    )
+    $seen = @{}
+    foreach ($candidate in $candidates) {
+        $path = [string]$candidate.Path
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
+        $key = Get-NormalizedClipboardPathKey $path
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        try {
+            New-Item -ItemType Directory -Force -Path $path -ErrorAction Stop | Out-Null
+        } catch {}
+        if (Test-DirectoryWritable $path) {
+            return @{ Path = $path; Source = [string]$candidate.Source; DefaultPath = $script:defaultTransferWindowsDir }
+        }
+    }
+    return @{ Path = ""; Source = "unavailable"; DefaultPath = $script:defaultTransferWindowsDir }
 }
 
 function Compress-Payload($payloadDir, $zipPath, $tmpZipPath) {
@@ -1472,6 +1723,12 @@ function Write-MacImportTcpAck($stream, $manifest) {
     }
 
     $ackLine = "MOONCLIPACK 1 id={0} kind={1} bytes={2} files={3} imported_paths={4}" -f $manifest.id, $manifest.kind, $manifest.bytes, $fileCount, $paths.Count
+    if (-not [string]::IsNullOrWhiteSpace([string]$manifest.destinationSource)) {
+        $ackLine = "$ackLine destination_source=$($manifest.destinationSource)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$manifest.destinationPath)) {
+        $ackLine = "$ackLine destination_path_b64=$(ConvertTo-StateBase64 ([string]$manifest.destinationPath))"
+    }
     $pathsForAck = @($paths | Select-Object -First 12)
     for ($i = 0; $i -lt $pathsForAck.Count; $i++) {
         $ackLine = "$ackLine imported_path_$($i + 1)_b64=$(ConvertTo-StateBase64 $pathsForAck[$i])"
@@ -1762,7 +2019,8 @@ $clipboardMacToWindowsTcpPort = Get-IntSetting $MoonlightClipboardMacToWindowsTc
 $clipboardWindowsToMacTcpPort = Get-IntSetting $MoonlightClipboardWindowsToMacTcpPort 47332
 $clipboardTcpIoTimeoutMs = Get-PositiveIntSetting $MoonlightClipboardTcpIoTimeoutMs 8000
 $enableTransferOversizeDirect = Test-SettingEnabled $MoonlightTransferOversizeDirect $true
-$transferWindowsDir = Get-ExpandedPathSetting $MoonlightTransferWindowsDir "%USERPROFILE%\Downloads\Moonlight Companion"
+$defaultTransferWindowsDir = Join-Path (Get-WindowsDownloadsDirectory) "Moonlight Companion"
+$transferWindowsDir = Resolve-TransferDirectorySetting $MoonlightTransferWindowsDir $defaultTransferWindowsDir
 $clipboardTcpListener = $null
 $loopSleepMs = if ($enableClipboardTcp) { 50 } else { $intervalMs }
 
@@ -1770,6 +2028,9 @@ Write-AgentLog "started"
 
 try {
     $removedStagingDirs = Remove-StaleReceiveStagingDirs $transferWindowsDir
+    if ((Get-NormalizedClipboardPathKey $defaultTransferWindowsDir) -ne (Get-NormalizedClipboardPathKey $transferWindowsDir)) {
+        $removedStagingDirs += Remove-StaleReceiveStagingDirs $defaultTransferWindowsDir
+    }
     if ($removedStagingDirs -gt 0) {
         Write-AgentLog ("removed {0} stale Windows receive staging folder(s)" -f $removedStagingDirs)
     }
@@ -1814,6 +2075,7 @@ try {
             }
 
             Invoke-DirectClipboardRequest
+            Invoke-TransferDestinationRequest
 
             $now = Get-Date
             if (Test-Path -LiteralPath $macZip) {
