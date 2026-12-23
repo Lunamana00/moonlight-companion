@@ -56,6 +56,10 @@ tcp_enabled="${MOONLIGHT_CLIPBOARD_TCP_ENABLED:-${MOONLIGHT_CLIPBOARD_TCP:-yes}}
 tcp_helper="${MOONLIGHT_CLIPBOARD_TCP_HELPER:-${runtime_dir}/mooncliptcp}"
 tcp_send_host="${MOONLIGHT_CLIPBOARD_TCP_SEND_HOST:-127.0.0.1}"
 tcp_send_port="${MOONLIGHT_CLIPBOARD_TCP_SEND_PORT:-47331}"
+tcp_destination=(send "$tcp_send_host" "$tcp_send_port")
+if [[ -n "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
+  tcp_destination=(send-socket "${MOONLIGHT_CLIPBOARD_TCP_SOCKET:-}")
+fi
 tcp_state="${MOONLIGHT_CLIPBOARD_TCP_STATE:-${runtime_dir}/clipboard-tcp-windows-state.txt}"
 mac_ignore_state="${MOONLIGHT_CLIPBOARD_MAC_IGNORE_STATE:-${runtime_dir}/clipboard-mac-ignore-state.txt}"
 mac_suspend_state="${MOONLIGHT_CLIPBOARD_MAC_SUSPEND_STATE:-${runtime_dir}/clipboard-mac-suspend-state.txt}"
@@ -85,7 +89,7 @@ ssh_opts=(
   -o ServerAliveCountMax=2
   -o StrictHostKeyChecking=accept-new
 )
-if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-p "$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-o "Port=$WINDOWS_SSH_PORT"); fi
 if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
 if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
@@ -570,7 +574,7 @@ upload_to_windows() {
   tcp_ack_state=""
   if [[ "$tcp_enabled" == "yes" && -x "$tcp_helper" ]]; then
     local output
-    if output="$("$tcp_helper" send "$tcp_send_host" "$tcp_send_port" "$zip_path" 2>/dev/null)"; then
+    if output="$("$tcp_helper" "${tcp_destination[@]}" "$zip_path" 2>/dev/null)"; then
       tcp_ack_state="$output"
       upload_transport="tcp"
       return 0

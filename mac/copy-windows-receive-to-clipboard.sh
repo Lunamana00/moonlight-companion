@@ -8,10 +8,8 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-if [[ -f "$config" ]]; then
-  # shellcheck source=/dev/null
-  source "$config"
-fi
+source "${script_dir}/host-config.sh"
+load_companion_config "$config"
 
 source "${script_dir}/apply-system-ssh-target.sh"
 apply_system_ssh_target
@@ -71,8 +69,7 @@ ssh_opts=(
   -o LogLevel=ERROR
   -o StrictHostKeyChecking=accept-new
 )
-scp_opts=("${ssh_opts[@]}")
-if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-p "$WINDOWS_SSH_PORT"); fi
+if [[ -n "$WINDOWS_SSH_PORT" ]]; then ssh_opts+=(-o "Port=$WINDOWS_SSH_PORT"); fi
 if [[ -n "$WINDOWS_SSH_IDENTITY_FILE" ]]; then ssh_opts+=(-i "$WINDOWS_SSH_IDENTITY_FILE"); fi
 if [[ -n "$WINDOWS_SSH_HOST_OVERRIDE" ]]; then ssh_opts+=(-o "HostName=$WINDOWS_SSH_HOST_OVERRIDE"); fi
 if [[ -n "$WINDOWS_SSH_USER" ]]; then ssh_opts+=(-o "User=$WINDOWS_SSH_USER"); fi
