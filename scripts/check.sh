@@ -11,7 +11,7 @@ bash -n \
   "${repo_dir}/scripts/package-release.sh" \
   "${repo_dir}/mac/moonlight-companion-launch.sh" \
   "${repo_dir}/mac/apply-system-ssh-target.sh" \
-  "${repo_dir}/mac/apply-system-ssh-target.sh" \
+  "${repo_dir}/mac/host-config.sh" \
   "${repo_dir}/mac/deploy-windows-agent.sh" \
   "${repo_dir}/mac/start-moonlight-clipboard-sync.sh" \
   "${repo_dir}/mac/start-moonlight-keyboard-helper.sh" \
@@ -37,5 +37,15 @@ swiftc "${repo_dir}/mac/moonlight-companion-cli.swift" -o "${repo_dir}/build/moo
 "${repo_dir}/build/MoonlightCompanionApp-check" --self-test-moonlight-stream-probe
 "${repo_dir}/build/MoonlightCompanionApp-check" --self-test-login-item
 "${repo_dir}/build/MoonlightCompanionApp-check" --self-test-system-ssh-config
+
+MOONLIGHT_COMPANION_INCLUDE_LOCAL_CONFIG=no "${repo_dir}/scripts/build-mac-app.sh" >/dev/null
+bundle_mac_dir="${repo_dir}/dist/Moonlight Companion.app/Contents/Resources/mac"
+for required_file in \
+  host-config.sh \
+  apply-system-ssh-target.sh \
+  deploy-windows-agent.sh \
+  send-files-to-windows.sh; do
+  test -f "${bundle_mac_dir}/${required_file}"
+done
 
 echo "ok"
