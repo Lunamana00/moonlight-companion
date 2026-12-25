@@ -11,12 +11,19 @@ fi
 source "${script_dir}/host-config.sh"
 load_companion_config "$config"
 
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
+
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
 WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
 WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}"
 WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
 WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "unavailable" ]]; then
+  echo "SSH configuration / agent authentication is unavailable for this host." >&2
+  exit 1
+fi
 WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
   export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"

@@ -17,10 +17,4 @@ launchctl bootout "gui/$(id -u)" "$clip_tcp_plist" >/dev/null 2>&1 || true
 launchctl bootout "gui/$(id -u)" "$clip_tunnel_plist" >/dev/null 2>&1 || true
 launchctl bootout "gui/$(id -u)" "$caps_plist" >/dev/null 2>&1 || true
 launchctl bootout "gui/$(id -u)" "$caps_tunnel_plist" >/dev/null 2>&1 || true
-rm -f "$plist"
-rm -f "$clip_tcp_plist"
-rm -f "$clip_tunnel_plist"
-rm -f "$caps_plist"
-rm -f "$caps_tunnel_plist"
-
 echo "Moonlight clipboard sync stopped."

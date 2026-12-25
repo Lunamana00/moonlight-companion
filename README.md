@@ -57,10 +57,12 @@ scripts/open-mac-app-background.sh "/Applications/Moonlight Companion.app"
 
 Click the Dock icon when you want to open the control window, adjust the settings, and click `Start Moonlight`. The app then:
 
-1. Verifies SSH access to the Windows host.
-2. Deploys or updates the Windows clipboard agent.
-3. Starts the macOS clipboard sync and Moonlight keyboard agents.
-4. Launches Moonlight with the configured stream settings.
+1. Starts the local keyboard helper so fullscreen mouse controls are ready.
+2. Launches Moonlight inactive with the configured stream settings.
+3. Watches that process's log until its input/video connection is established, then brings the stream window forward if requested.
+4. Verifies SSH and starts or updates the Windows agent, clipboard sync, and tunnels in the background.
+
+One-click startup has a bounded recovery for Moonlight's CLI host-discovery stall: if the host is already online but no stream request has been sent for 12 seconds, Companion gracefully restarts only its own attempt once. Offline hosts, connection errors, and sessions that have already sent a launch/resume request are not automatically restarted. Closing Moonlight or cancelling startup stops the attempt without reconnecting. Startup errors are reported in the live log console; a running Moonlight process alone is not considered an active stream.
 
 Use `Manage Hosts` to add, edit, or remove Internet hosts and their stream, SSH, and Companion service ports. When a scanned host has a private LAN IPv4 address, Companion records or updates its Wake-on-LAN MAC address from the macOS neighbor table when available. Each host can use the SSH settings from `~/.ssh/config` or `ssh-agent`, a selected private key file, or password authentication. Passwords are stored in the macOS Keychain and read by OpenSSH through an askpass helper; they are not written to the host list or passed on the command line. The menu bar item includes a `Connect to last host` command and a host submenu under `Start Moonlight`.
 
@@ -76,6 +78,8 @@ Companion also exposes a local CLI and control socket. After building or install
 ```
 
 The CLI connects to `~/Library/Application Support/MoonlightCompanion/control.sock`, starts the installed app in the background when needed, and uses the same command dispatcher as the built-in command field in the live log console. Supported commands include `status`, `start [HOST]`, `stop`, `start-services`, `stop-services`, `check-services`, `hosts`, `host list/select/add/delete`, `refresh-hosts`, `wake [HOST] [MAC]`, `show`, `hide`, `logs`, `open-log-directory`, `test-transfer`, `send-files PATH...`, transfer reveal/copy actions, drop overlay controls, `permissions`, `manage-hosts`, `config get KEY`, `config set KEY VALUE`, and `quit`. `wake` only sends a Wake-on-LAN packet after the selected host has been refreshed and is explicitly detected as offline; online or unknown-status hosts are rejected.
+
+Login startup leaves an unchanged LaunchAgent file intact, including its modification time and inode. Saving unrelated settings does not register the login item again. Local builds use an explicit application identifier in their ad-hoc signing requirement rather than a requirement tied to each build's code hash, so the app retains a consistent local identity across rebuilds.
 
 Inside the Moonlight session, use Windows shortcuts:
 
@@ -116,6 +120,8 @@ Use `Test File Transfer` in the GUI to refresh the Windows agent, start the Mac 
 These steps assume a fresh Mac client and a fresh Windows Sunshine host.
 
 ### 1. Prepare The Windows Host
+
+For guided setup and later troubleshooting, use the portable [Windows deployment and diagnostic tool](windows/companion-tool/README.md). It builds a single EXE using Windows system components, embeds the Companion agent, and provides explicit SSH setup, LAN firewall repair, public-key import, agent deployment, read-only diagnosis, live selectable logs, redacted reports, and a CLI. Build on Windows with `windows/companion-tool/build.ps1`; no additional runtime installation is needed on supported Windows 10/11 desktops. Sunshine remains a separate installation. The existing manual steps below are also supported.
 
 Install and configure:
 
@@ -210,6 +216,8 @@ MOONLIGHT_DISPLAY_MODE="windowed"
 MOONLIGHT_DISPLAY_INDEX="default"
 MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS="180"
 MOONLIGHT_VIDEO_CODEC="HEVC"
+MOONLIGHT_HDR="no"
+MOONLIGHT_AUDIO_ON_HOST="no"
 MOONLIGHT_ABSOLUTE_MOUSE="yes"
 MOONLIGHT_QUIT_EXISTING="yes"
 MOONLIGHT_COMPANION_SHOW_WINDOW_ON_LAUNCH="no"

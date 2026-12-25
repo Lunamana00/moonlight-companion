@@ -8,8 +8,13 @@ if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
 
-source "${script_dir}/host-config.sh"
-load_companion_config "$config"
+if [[ -f "$config" ]]; then
+  # shellcheck source=/dev/null
+  source "$config"
+fi
+
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
 
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
@@ -35,6 +40,7 @@ MOONLIGHT_DISPLAY_INDEX="${MOONLIGHT_DISPLAY_INDEX:-default}"
 MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS="${MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS:-180}"
 MOONLIGHT_VIDEO_CODEC="${MOONLIGHT_VIDEO_CODEC:-HEVC}"
 MOONLIGHT_HDR="${MOONLIGHT_HDR:-no}"
+MOONLIGHT_AUDIO_ON_HOST="${MOONLIGHT_AUDIO_ON_HOST:-no}"
 MOONLIGHT_CAPTURE_SYSTEM_KEYS="${MOONLIGHT_CAPTURE_SYSTEM_KEYS:-always}"
 MOONLIGHT_ABSOLUTE_MOUSE="${MOONLIGHT_ABSOLUTE_MOUSE:-yes}"
 MOONLIGHT_QUIT_EXISTING="${MOONLIGHT_QUIT_EXISTING:-yes}"
@@ -55,9 +61,10 @@ MOONLIGHT_TRANSFER_WINDOWS_DIR="${MOONLIGHT_TRANSFER_WINDOWS_DIR:-%USERPROFILE%\
 MOONLIGHT_TRANSFER_NOTIFY="${MOONLIGHT_TRANSFER_NOTIFY:-yes}"
 MOONLIGHT_TRANSFER_REVEAL_MAC_DIR="${MOONLIGHT_TRANSFER_REVEAL_MAC_DIR:-no}"
 
-log_dir="${HOME}/Library/Logs"
+log_dir="${MOONLIGHT_COMPANION_LOG_DIR:-${HOME}/Library/Logs/Moonlight Companion}"
 mkdir -p "$log_dir"
 log_path="${log_dir}/moonlight-companion-launch.log"
+launch_guard_pid=""
 
 log() {
   printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$log_path"
@@ -109,10 +116,16 @@ probe_ssh_connection() {
 }
 
 select_windows_ssh_target() {
+  if [[ "${WINDOWS_SSH_AUTH_METHOD:-config}" == "unavailable" ]]; then
+    log "system SSH configuration has no matching host rule; refusing SSH service startup"
+    return 1
+  fi
   configure_ssh_options
   if [[ -z "${MOONLIGHT_COMPANION_TARGET_HOST:-}" ]]; then
-    select_windows_ssh
-    return
+    if probe_ssh_connection; then
+      return 0
+    fi
+    return 1
   fi
 
   if probe_ssh_connection; then
@@ -131,57 +144,9 @@ select_windows_ssh_target() {
   return 1
 }
 
-ssh_ready() {
-  ssh "${ssh_opts[@]}" "$1" "powershell.exe -NoProfile -NonInteractive -Command \"Write-Output ssh-ok\"" >/dev/null
-}
-
-select_windows_ssh() {
-  local configured="$WINDOWS_SSH"
-  if [[ "$configured" == "moonlight-windows" && "$MOONLIGHT_HOST" != "$configured" && "$MOONLIGHT_HOST" != "100.x.y.z" ]]; then
-    if ssh_ready "$MOONLIGHT_HOST"; then
-      WINDOWS_SSH="$MOONLIGHT_HOST"
-      return 0
-    fi
-    WINDOWS_SSH_HOST_OVERRIDE="$MOONLIGHT_HOST"
-    configure_ssh_options
-    ssh_ready "$configured"
-    return
-  fi
-  if ssh_ready "$configured"; then
-    WINDOWS_SSH="$configured"
-  elif [[ "$MOONLIGHT_HOST" != "$configured" ]] && ssh_ready "$MOONLIGHT_HOST"; then
-    WINDOWS_SSH="$MOONLIGHT_HOST"
-  else
-    return 1
-  fi
-}
-
-run_ssh_target_selection_self_test() {
-  ssh_ready() { [[ "$1" == "ITEMHW" ]]; }
-  WINDOWS_SSH="moonlight-windows"
-  MOONLIGHT_HOST="ITEMHW"
-  select_windows_ssh
-  [[ "$WINDOWS_SSH" == "ITEMHW" ]] || return 1
-
-  ssh_ready() { [[ "$1" == "5070lab" ]]; }
-  WINDOWS_SSH="5070lab"
-  MOONLIGHT_HOST="LAB5070"
-  select_windows_ssh
-  [[ "$WINDOWS_SSH" == "5070lab" ]] || return 1
-
-  ssh_ready() { return 1; }
-  WINDOWS_SSH="stale"
-  MOONLIGHT_HOST="offline"
-  if select_windows_ssh; then
-    return 1
-  fi
-  echo "ssh target selection self-test ok"
-}
-
 start_mac_clipboard_sync() {
   log "starting Mac clipboard sync"
-  MOONLIGHT_COMPANION_TARGET_HOST="${MOONLIGHT_COMPANION_TARGET_HOST:-$MOONLIGHT_HOST}" \
-    MOONLIGHT_CLIPBOARD_MAX_BYTES="$MOONLIGHT_CLIPBOARD_MAX_BYTES" \
+  MOONLIGHT_CLIPBOARD_MAX_BYTES="$MOONLIGHT_CLIPBOARD_MAX_BYTES" \
     MOONLIGHT_CLIPBOARD_TCP="$MOONLIGHT_CLIPBOARD_TCP" \
     MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_PORT="$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_PORT" \
     MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT="$MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT" \
@@ -205,14 +170,53 @@ start_mac_clipboard_sync() {
     SSH_ASKPASS_REQUIRE="${SSH_ASKPASS_REQUIRE:-}" \
     DISPLAY="${DISPLAY:-}" \
     WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
+    WINDOWS_SSH_CONFIG_TARGET="${WINDOWS_SSH_CONFIG_TARGET:-}" \
+    MOONLIGHT_SKIP_KEYBOARD_HELPER_START="yes" \
     "${script_dir}/start-moonlight-clipboard-sync.sh" >> "$log_path" 2>&1
 }
 
 stop_moonlight() {
-  log "stopping Moonlight"
-  osascript -e 'tell application "Moonlight" to quit' >/dev/null 2>&1 || true
-  sleep 0.8
-  pkill -f "/Moonlight.app/Contents/MacOS/Moonlight .* stream " >/dev/null 2>&1 || true
+  local pid attempt
+  local moonlight_pids=()
+  local remaining_pids=()
+
+  # GUI streams have no "stream" command-line argument. Signal the exact
+  # Moonlight executable for this user, without relying on Apple Events access.
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && moonlight_pids+=("$pid")
+  done < <(pgrep -u "$(id -u)" -x Moonlight || true)
+  if [[ ${#moonlight_pids[@]} -eq 0 ]]; then
+    log "Moonlight is already stopped"
+    return 0
+  fi
+
+  log "stopping Moonlight: ${moonlight_pids[*]}"
+  for pid in "${moonlight_pids[@]}"; do
+    if ! kill -TERM "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+      echo "Could not stop Moonlight process $pid." >&2
+      return 1
+    fi
+  done
+
+  # A single SIGTERM lets Moonlight clean up its streams. Do not send another
+  # signal during cleanup; Moonlight treats a second one as an immediate exit.
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    remaining_pids=()
+    for pid in "${moonlight_pids[@]}"; do
+      if kill -0 "$pid" 2>/dev/null; then
+        remaining_pids+=("$pid")
+      fi
+    done
+    if [[ ${#remaining_pids[@]} -eq 0 ]]; then
+      log "Moonlight stopped"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  log "Moonlight stop timed out: ${remaining_pids[*]}"
+  echo "Moonlight did not exit within 5 seconds (processes: ${remaining_pids[*]})." >&2
+  return 1
 }
 
 position_moonlight_window() {
@@ -418,6 +422,12 @@ launch_moonlight() {
     args+=(--no-hdr)
   fi
 
+  if [[ "$(normalize_yes_no "$MOONLIGHT_AUDIO_ON_HOST")" == "yes" ]]; then
+    args+=(--audio-on-host)
+  else
+    args+=(--no-audio-on-host)
+  fi
+
   if [[ "$MOONLIGHT_ABSOLUTE_MOUSE" == "yes" ]]; then
     args+=(--absolute-mouse)
   fi
@@ -425,46 +435,44 @@ launch_moonlight() {
   args+=(stream "$MOONLIGHT_HOST" "$MOONLIGHT_STREAM_APP")
 
   log "launching Moonlight: ${args[*]}"
-  if [[ "$(normalize_yes_no "$MOONLIGHT_ACTIVATE_ON_LAUNCH")" == "yes" ]]; then
-    open -n "$MOONLIGHT_APP" --args "${args[@]}"
-  else
-    open -g -n "$MOONLIGHT_APP" --args "${args[@]}"
+  local guard_path="${script_dir}/moonlight-launch"
+  if [[ ! -x "$guard_path" ]]; then
+    guard_path="${repo_dir}/build/moonlight-launch"
   fi
-  activate_moonlight_after_launch &
+  if [[ ! -x "$guard_path" ]]; then
+    echo "Moonlight launch supervisor is missing. Rebuild Moonlight Companion." >&2
+    return 1
+  fi
+  trap 'cancel_moonlight_launch' TERM INT
+  "$guard_path" "$MOONLIGHT_APP" "$(normalize_yes_no "$MOONLIGHT_ACTIVATE_ON_LAUNCH")" -- "${args[@]}" &
+  launch_guard_pid=$!
+  local result=0
+  wait "$launch_guard_pid" || result=$?
+  launch_guard_pid=""
+  trap - TERM INT
+  if [[ "$result" -ne 0 ]]; then
+    [[ "$result" -eq 130 ]] || echo "Moonlight connection failed. See Live Logs for details." >&2
+    return "$result"
+  fi
   position_moonlight_window &
 }
 
-activate_moonlight_after_launch() {
-  if [[ "$(normalize_yes_no "$MOONLIGHT_ACTIVATE_ON_LAUNCH")" != "yes" ]]; then
-    return 0
+cancel_moonlight_launch() {
+  if [[ -n "$launch_guard_pid" ]]; then
+    kill -TERM "$launch_guard_pid" 2>/dev/null || true
+    wait "$launch_guard_pid" 2>/dev/null || true
   fi
-  for _ in {1..30}; do
-    if pgrep -x "Moonlight" >/dev/null 2>&1 && \
-      osascript -e 'tell application "Moonlight" to activate' >/dev/null 2>&1; then
-      log "Moonlight activated after launch"
-      return 0
-    fi
-    sleep 0.1
-  done
-  log "Moonlight activation after launch timed out"
+  exit 130
 }
 
-stop_services_for_other_host() {
-  local agents="${HOME}/Library/LaunchAgents"
-  local sync_plist="${agents}/com.lunamana.moonlight-clipboard-sync.plist"
-  local target="${MOONLIGHT_COMPANION_TARGET_HOST:-$MOONLIGHT_HOST}" installed_host
-  if [[ -f "$sync_plist" ]]; then
-    installed_host="$(/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables:MOONLIGHT_COMPANION_TARGET_HOST' "$sync_plist" 2>/dev/null)" || installed_host=""
-    if [[ -n "$installed_host" && "$installed_host" == "$target" ]]; then return 0; fi
-  elif [[ ! -f "${agents}/com.lunamana.moonlight-clipboard-tunnel.plist" && ! -f "${agents}/com.lunamana.moonlight-capslock-tunnel.plist" ]]; then
-    return 0
-  fi
-  "${script_dir}/stop-moonlight-clipboard-sync.sh" >> "$log_path" 2>&1
-}
-
-start_companion_services() {
+start_background_services() {
   (
     set +e
+    if ! select_windows_ssh_target; then
+      log "background services failed: no SSH credentials could reach the current Moonlight host"
+      exit 1
+    fi
+
     agent_check='$agents = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*windows-clipboard-agent.ps1*" }); if ($agents.Count -gt 0) { exit 0 } else { exit 1 }'
     agent_check_encoded="$(printf '%s' "$agent_check" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
     if ssh "${ssh_opts[@]}" "$WINDOWS_SSH" "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${agent_check_encoded}" >/dev/null 2>&1; then
@@ -472,9 +480,8 @@ start_companion_services() {
     else
       log "deploying Windows clipboard agent to ${WINDOWS_SSH} in background"
       if ! MOONLIGHT_COMPANION_CONFIG="$config" \
-        MOONLIGHT_COMPANION_TARGET_HOST="${MOONLIGHT_COMPANION_TARGET_HOST:-$MOONLIGHT_HOST}" \
-        WINDOWS_SSH="$WINDOWS_SSH" \
         WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
+        WINDOWS_SSH_CONFIG_TARGET="${WINDOWS_SSH_CONFIG_TARGET:-}" \
         WINDOWS_SSH_PORT="$WINDOWS_SSH_PORT" \
         WINDOWS_SSH_IDENTITY_FILE="$WINDOWS_SSH_IDENTITY_FILE" \
         WINDOWS_SSH_USER="$WINDOWS_SSH_USER" \
@@ -496,11 +503,14 @@ start_companion_services() {
       exit 1
     fi
     log "background services ready"
-  ) >> "$log_path" 2>&1 </dev/null
+  ) >> "$log_path" 2>&1 </dev/null &
+  log "background services starting"
 }
 
 start_keyboard_helper_before_stream() {
-  if [[ "$(normalize_yes_no "$MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN")" != "yes" ]]; then
+  if [[ "$(normalize_yes_no "$MOONLIGHT_AUTO_GAME_MOUSE_FULLSCREEN")" != "yes" &&
+        "$(normalize_yes_no "$MOONLIGHT_CAPSLOCK_HANGUL")" != "yes" &&
+        "$(normalize_yes_no "$MOONLIGHT_SHORTCUT_REMAP")" != "yes" ]]; then
     return 0
   fi
   log "starting fullscreen mouse keyboard helper before Moonlight"
@@ -510,6 +520,14 @@ start_keyboard_helper_before_stream() {
     MOONLIGHT_SHORTCUT_REMAP="$MOONLIGHT_SHORTCUT_REMAP" \
     MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_PORT" \
     MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT="$MOONLIGHT_CAPSLOCK_HANGUL_TCP_LOCAL_PORT" \
+    WINDOWS_SSH="$WINDOWS_SSH" \
+    WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}" \
+    WINDOWS_SSH_CONFIG_TARGET="${WINDOWS_SSH_CONFIG_TARGET:-}" \
+    WINDOWS_SSH_PORT="$WINDOWS_SSH_PORT" \
+    WINDOWS_SSH_IDENTITY_FILE="$WINDOWS_SSH_IDENTITY_FILE" \
+    WINDOWS_SSH_USER="$WINDOWS_SSH_USER" \
+    WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}" \
+    WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}" \
     "${script_dir}/start-moonlight-keyboard-helper.sh" >> "$log_path" 2>&1; then
     log "fullscreen mouse keyboard helper ready"
   else
@@ -561,22 +579,14 @@ main() {
   case "${1:-start}" in
     start)
       ;;
-    start-stream)
-      stop_services_for_other_host
-      start_keyboard_helper_before_stream
-      launch_moonlight
-      exit 0
-      ;;
     stop-moonlight)
       stop_moonlight
       exit 0
       ;;
     start-services)
-      stop_services_for_other_host
       start_keyboard_helper_before_stream
-      check_background_services
-      start_companion_services
-      exit $?
+      start_background_services
+      exit 0
       ;;
     check-services)
       check_background_services
@@ -586,23 +596,23 @@ main() {
       "${script_dir}/stop-moonlight-clipboard-sync.sh"
       exit 0
       ;;
-    self-test-ssh-target-selection)
-      run_ssh_target_selection_self_test
-      exit
-      ;;
     *)
-      echo "usage: $0 [start|start-stream|stop-moonlight|start-services|check-services|stop-services|self-test-ssh-target-selection]" >&2
+      echo "usage: $0 [start|stop-moonlight|start-services|check-services|stop-services]" >&2
       exit 2
       ;;
   esac
 
-  stop_services_for_other_host
   start_keyboard_helper_before_stream
   launch_moonlight
 
-  # Streaming does not depend on SSH, so bring up the picture before sidecars.
-  (select_windows_ssh_target && start_companion_services) >> "$log_path" 2>&1 </dev/null &
-  log "Moonlight launched; clipboard and SSH services starting in background"
+  # The supervisor returns only after input/video streaming is established.
+  # Keep SSH/probes (including Moonlight list) out of the initial CLI handshake.
+  if [[ "${MOONLIGHT_COMPANION_DEFER_SERVICES:-no}" != "yes" ]]; then
+    start_background_services
+    log "Moonlight stream established; clipboard and SSH services starting in background"
+  else
+    log "Moonlight stream established; Companion will check and start auxiliary services"
+  fi
 }
 
 main "$@"
