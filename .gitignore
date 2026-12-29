@@ -4,3 +4,5 @@ build/
 config/moonlight-companion.conf
 *.log
 *.tmp
+
+work/

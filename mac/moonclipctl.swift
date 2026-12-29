@@ -361,7 +361,7 @@ func exportExistingFilesMetadataWithoutCopy(_ urls: [URL]) throws -> Manifest? {
     return Manifest(version: 2, origin: "mac", kind: "files", id: "files:\(contentHash)", bytes: total, textFile: nil, imageFile: nil, files: items)
 }
 
-func exportFiles(_ urls: [URL], to dir: URL) throws -> Manifest {
+func exportFiles(_ urls: [URL], to dir: URL, origin: String = "mac") throws -> Manifest {
     try validateFileDropSources(urls)
     let filesDir = dir.appendingPathComponent("files")
     try fm.createDirectory(at: filesDir, withIntermediateDirectories: true)
@@ -394,7 +394,7 @@ func exportFiles(_ urls: [URL], to dir: URL) throws -> Manifest {
         }
 
         let contentHash = sha256Hex(hashLines.sorted().joined(separator: "\n"))
-        return Manifest(version: 2, origin: "mac", kind: "files", id: "files:\(contentHash)", bytes: total, textFile: nil, imageFile: nil, files: items)
+        return Manifest(version: 2, origin: origin, kind: "files", id: "files:\(contentHash)", bytes: total, textFile: nil, imageFile: nil, files: items)
     } catch {
         try? fm.removeItem(at: filesDir)
         throw error
@@ -734,7 +734,7 @@ do {
         guard CommandLine.arguments.count >= 4 else { throw ClipError.usage }
         try ensureCleanDirectory(dir)
         let urls = CommandLine.arguments.dropFirst(3).map { URL(fileURLWithPath: $0).standardizedFileURL }
-        let manifest = try exportFiles(urls, to: dir)
+        let manifest = try exportFiles(urls, to: dir, origin: "mac-drop")
         try writeJSON(manifest, to: dir.appendingPathComponent("manifest.json"))
         printManifest(manifest)
     case "set-files":

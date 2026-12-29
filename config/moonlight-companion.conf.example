@@ -16,6 +16,7 @@ MOONLIGHT_DISPLAY_INDEX="default"
 MOONLIGHT_DISPLAY_PLACEMENT_TIMEOUT_SECONDS="180"
 MOONLIGHT_VIDEO_CODEC="HEVC"
 MOONLIGHT_HDR="no"
+MOONLIGHT_AUDIO_ON_HOST="no"
 MOONLIGHT_CAPTURE_SYSTEM_KEYS="always"
 MOONLIGHT_ABSOLUTE_MOUSE="yes"
 # Automatically toggle Moonlight's Control+Option+Shift+M mouse mode when the stream enters/leaves fullscreen.

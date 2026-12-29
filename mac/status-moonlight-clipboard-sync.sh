@@ -14,9 +14,6 @@ clip_tcp_plist="${HOME}/Library/LaunchAgents/${clip_tcp_label}.plist"
 clip_tunnel_plist="${HOME}/Library/LaunchAgents/${clip_tunnel_label}.plist"
 caps_plist="${HOME}/Library/LaunchAgents/${caps_label}.plist"
 caps_tunnel_plist="${HOME}/Library/LaunchAgents/${caps_tunnel_label}.plist"
-log_path="${HOME}/Library/Logs/moonlight-clipboard-sync.log"
-caps_log_path="${HOME}/Library/Logs/moonlight-capslock-hangul.log"
-
 if [[ ! -f "$config" ]]; then
   config="${repo_dir}/config/moonlight-companion.conf.example"
 fi
@@ -24,12 +21,23 @@ fi
 source "${script_dir}/host-config.sh"
 load_companion_config "$config"
 
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
+
+log_dir="${MOONLIGHT_COMPANION_LOG_DIR:-${HOME}/Library/Logs/Moonlight Companion}"
+log_path="${log_dir}/moonlight-clipboard-sync.log"
+caps_log_path="${log_dir}/moonlight-capslock-hangul.log"
+
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
 WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
 WINDOWS_SSH_HOST_OVERRIDE="${WINDOWS_SSH_HOST_OVERRIDE:-}"
 WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
 WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "unavailable" ]]; then
+  echo "SSH configuration / agent authentication is unavailable for this host." >&2
+  exit 1
+fi
 WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
   export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"

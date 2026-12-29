@@ -16,9 +16,16 @@ mkdir -p "$macos_dir" "$resources_dir/mac" "$resources_dir/windows" "$resources_
 
 swiftc \
   "${repo_dir}/mac/MoonlightCompanionApp.swift" \
+  "${repo_dir}/mac/MoonlightConnectionLog.swift" \
   -o "${macos_dir}/${executable_name}" \
   -framework AppKit \
   -framework Security
+
+swiftc \
+  "${repo_dir}/mac/moonlight-launch.swift" \
+  "${repo_dir}/mac/MoonlightConnectionLog.swift" \
+  -o "${resources_dir}/mac/moonlight-launch" \
+  -framework AppKit
 
 swiftc \
   "${repo_dir}/mac/moonlight-companion-cli.swift" \
@@ -27,6 +34,7 @@ swiftc \
 cp \
   "${repo_dir}/mac/moonlight-companion-launch.sh" \
   "${repo_dir}/mac/host-config.sh" \
+  "${repo_dir}/mac/apply-system-ssh-target.sh" \
   "${repo_dir}/mac/deploy-windows-agent.sh" \
   "${repo_dir}/mac/start-moonlight-clipboard-sync.sh" \
   "${repo_dir}/mac/start-moonlight-keyboard-helper.sh" \
@@ -88,5 +96,13 @@ cat > "${contents_dir}/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+# swiftc's default ad-hoc signature identifies the executable by its changing
+# cdhash. Use a stable local requirement so replacing a build does not give
+# the login item a new application identity on every update.
+codesign --force --sign - --identifier com.lunamana.moonlight-companion \
+  --requirements '=designated => identifier "com.lunamana.moonlight-companion"' \
+  "$app_path"
+codesign --verify --strict "$app_path"
 
 echo "$app_path"

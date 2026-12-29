@@ -11,11 +11,18 @@ fi
 source "${script_dir}/host-config.sh"
 load_companion_config "$config"
 
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
+
 WINDOWS_SSH="${WINDOWS_SSH:-moonlight-windows}"
 WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
 WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
 WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
 WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "unavailable" ]]; then
+  echo "SSH configuration / agent authentication is unavailable for this host." >&2
+  exit 1
+fi
 WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
   export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
@@ -30,13 +37,14 @@ MOONLIGHT_CLIPBOARD_MAC_TO_WINDOWS_TCP_LOCAL_PORT="${MOONLIGHT_CLIPBOARD_MAC_TO_
 MOONLIGHT_TRANSFER_CONFIRM_TIMEOUT_MS="${MOONLIGHT_TRANSFER_CONFIRM_TIMEOUT_MS:-1800}"
 MOONLIGHT_TRANSFER_OVERSIZE_DIRECT="${MOONLIGHT_TRANSFER_OVERSIZE_DIRECT:-yes}"
 MOONLIGHT_TRANSFER_WINDOWS_DIR="${MOONLIGHT_TRANSFER_WINDOWS_DIR:-%USERPROFILE%\\Downloads\\Moonlight Companion}"
+MOONLIGHT_TRANSFER_MODE="${MOONLIGHT_TRANSFER_MODE:-drop}"
 
 runtime_dir="${MOONLIGHT_CLIPBOARD_RUNTIME_DIR:-${HOME}/Library/Application Support/MoonlightClipboardSync}"
 helper="${MOONLIGHT_CLIPBOARD_HELPER:-${runtime_dir}/moonclipctl}"
 tcp_helper="${MOONLIGHT_CLIPBOARD_TCP_HELPER:-${runtime_dir}/mooncliptcp}"
 source_helper="${script_dir}/moonclipctl.swift"
 source_tcp_helper="${script_dir}/mooncliptcp.swift"
-log_path="${MOONLIGHT_CLIPBOARD_LOG:-${HOME}/Library/Logs/moonlight-clipboard-sync.log}"
+log_path="${MOONLIGHT_CLIPBOARD_LOG:-${MOONLIGHT_COMPANION_LOG_DIR:-${HOME}/Library/Logs/Moonlight Companion}/moonlight-clipboard-sync.log}"
 
 remote_dir=".moonlight-clipboard-sync"
 remote_mac_zip="${remote_dir}/mac-to-windows.zip"
@@ -44,6 +52,8 @@ remote_mac_tmp="${remote_dir}/mac-to-windows.zip.tmp"
 remote_direct_zip="${remote_dir}/mac-to-windows-direct.zip"
 remote_direct_tmp="${remote_dir}/mac-to-windows-direct.zip.tmp"
 remote_direct_script="${remote_dir}/mac-to-windows-direct.ps1"
+remote_destination_request="${remote_dir}/transfer-destination-request.txt"
+remote_destination_response="${remote_dir}/transfer-destination-response.txt"
 
 ssh_opts=(
   -q
@@ -237,6 +247,23 @@ state_path_value() {
   state_text_value "$state" "$key"
 }
 
+log_imported_destinations() {
+  local state="$1"
+  local count index path normalized destination source
+  count="$(state_text_value "$state" imported_paths)"
+  [[ "$count" =~ ^[0-9]+$ ]] || return 0
+  source="$(state_text_value "$state" destination_source)"
+  for ((index = 1; index <= count; index++)); do
+    path="$(state_path_value "$state" "imported_path_${index}")"
+    [[ -n "$path" ]] || continue
+    normalized="${path//\\//}"
+    destination="${normalized%/*}"
+    [[ -n "$source" ]] || source="resolved"
+    log "File transfer destination (source=${source}): ${destination}"
+    log "File transferred to Windows: ${path}"
+  done
+}
+
 imported_path_names_from_state() {
   awk -F= '$1 ~ /^imported_path_[0-9]+$/ {
     value = substr($0, length($1) + 2)
@@ -321,10 +348,17 @@ write_transfer_result_state() {
   local state_path="${MOONLIGHT_TRANSFER_RESULT_STATE:-}"
   [[ -n "$state_path" ]] || return 0
 
-  local state_dir tmp_path imported_path index
+  local state_dir tmp_path imported_path index destination_path destination_source
   state_dir="$(dirname "$state_path")"
   tmp_path="${state_path}.tmp"
   mkdir -p "$state_dir" 2>/dev/null || return 0
+  destination_path="$(state_path_value "${windows_import_state:-}" destination_path)"
+  if [[ -z "$destination_path" && "${imported_paths:-0}" =~ ^[0-9]+$ && "${imported_paths:-0}" -gt 0 ]]; then
+    destination_path="$(state_path_value "${windows_import_state:-}" imported_path_1)"
+    destination_path="${destination_path//\\//}"
+    destination_path="${destination_path%/*}"
+  fi
+  destination_source="$(state_text_value "${windows_import_state:-}" destination_source)"
   {
     printf 'id=%s\n' "${payload_id:-}"
     printf 'kind=%s\n' "${kind:-}"
@@ -333,6 +367,9 @@ write_transfer_result_state() {
     printf 'confirmation=%s\n' "${windows_import_confirmation:-pending}"
     printf 'imported_paths=%s\n' "${imported_paths:-0}"
     printf 'imported_names_b64=%s\n' "${imported_names_b64:-}"
+    printf 'destination_path=%s\n' "$destination_path"
+    printf 'destination_path_b64=%s\n' "$(printf '%s' "$destination_path" | base64_state_value)"
+    printf 'destination_source=%s\n' "$destination_source"
     printf 'clipboard_ready=%s\n' "${clipboard_ready:-yes}"
     if [[ "${imported_paths:-0}" =~ ^[0-9]+$ ]]; then
       for ((index = 1; index <= imported_paths; index++)); do
@@ -502,10 +539,37 @@ send_zip() {
   transport="ssh"
 }
 
+request_windows_transfer_destination() {
+  local request_id request_path script encoded output
+  request_id="$(/usr/bin/uuidgen | tr '[:upper:]' '[:lower:]')"
+  request_path="${tmp_dir}/transfer-destination-request.txt"
+  {
+    printf 'id=%s\n' "$request_id"
+    printf 'mode=%s\n' "$MOONLIGHT_TRANSFER_MODE"
+  } > "$request_path"
+  if ! scp "${scp_opts[@]}" "$request_path" "${WINDOWS_SSH}:${remote_destination_request}" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  script="\$ErrorActionPreference = 'Stop'; \$dir = Join-Path \$env:USERPROFILE '.moonlight-clipboard-sync'; \$responsePath = Join-Path \$dir 'transfer-destination-response.txt'; \$deadline = (Get-Date).AddSeconds(2); do { if (Test-Path -LiteralPath \$responsePath) { \$state = @{}; Get-Content -LiteralPath \$responsePath -Encoding UTF8 | ForEach-Object { \$index = \$_.IndexOf('='); if (\$index -gt 0) { \$state[\$_.Substring(0, \$index)] = \$_.Substring(\$index + 1).TrimEnd([char]13) } }; if ([string]\$state['id'] -eq '${request_id}') { \$state.GetEnumerator() | ForEach-Object { \"{0}={1}\" -f \$_.Key, \$_.Value }; exit 0 } }; Start-Sleep -Milliseconds 50 } while ((Get-Date) -lt \$deadline); exit 1"
+  encoded="$(printf '%s' "$script" | encode_powershell)"
+  output="$(ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
+    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}" 2>/dev/null)" || return 1
+  [[ -n "$output" ]] || return 1
+  printf '%s\n' "$output"
+}
+
 send_direct_to_windows_receive_folder() {
   local zip_path="$1"
-  local transfer_dir_literal script_path state ssh_status
-  transfer_dir_literal="$(ps_single_quoted "$MOONLIGHT_TRANSFER_WINDOWS_DIR")"
+  local transfer_dir_literal transfer_source_literal default_dir_literal script_path state ssh_status
+  local requested_dir="${2:-}"
+  local requested_source="${3:-configured}"
+  local default_dir="${4:-%USERPROFILE%\\Downloads\\Moonlight Companion}"
+  local transfer_dir="${requested_dir:-$MOONLIGHT_TRANSFER_WINDOWS_DIR}"
+  [[ -n "$requested_dir" ]] || requested_source="configured"
+  transfer_dir_literal="$(ps_single_quoted "$transfer_dir")"
+  transfer_source_literal="$(ps_single_quoted "$requested_source")"
+  default_dir_literal="$(ps_single_quoted "$default_dir")"
   script_path="${tmp_dir}/mac-to-windows-direct.ps1"
 
   progress "Uploading oversized payload directly to the Windows receive folder."
@@ -724,6 +788,12 @@ function Request-FileDropClipboard([string]\$requestId, [string[]]\$paths) {
 }
 
 \$remoteDir = Join-Path \$env:USERPROFILE ".moonlight-clipboard-sync"
+\$directLogPath = Join-Path \$remoteDir "windows-agent.log"
+function Write-DirectTransferLog([string]\$message) {
+  try {
+    Add-Content -LiteralPath \$directLogPath -Value ("{0} {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), \$message) -Encoding UTF8
+  } catch {}
+}
 \$zipPath = Join-Path \$remoteDir "mac-to-windows-direct.zip"
 \$tmpZipPath = Join-Path \$remoteDir "mac-to-windows-direct.zip.tmp"
 \$payloadDir = Join-Path \$remoteDir "direct-mac-payload"
@@ -732,10 +802,17 @@ function Request-FileDropClipboard([string]\$requestId, [string[]]\$paths) {
 if ([string]::IsNullOrWhiteSpace(\$transferDir)) {
   \$transferDir = Join-Path \$env:USERPROFILE "Downloads\\Moonlight Companion"
 }
+\$transferSource = ${transfer_source_literal}
+\$defaultTransferDir = [Environment]::ExpandEnvironmentVariables(${default_dir_literal})
+\$fallbackTransferDir = [Environment]::ExpandEnvironmentVariables($(ps_single_quoted "$MOONLIGHT_TRANSFER_WINDOWS_DIR"))
+if ([string]::IsNullOrWhiteSpace(\$fallbackTransferDir)) {
+  \$fallbackTransferDir = Join-Path \$env:USERPROFILE "Downloads\\Moonlight Companion"
+}
 
 \$directTransferError = \$null
 try {
   New-Item -ItemType Directory -Force -Path \$remoteDir | Out-Null
+  Write-DirectTransferLog ("Mac -> Windows direct transfer destination selected: {0}" -f \$transferDir)
   Move-Item -LiteralPath \$tmpZipPath -Destination \$zipPath -Force
   if (Test-Path -LiteralPath \$payloadDir) {
     Remove-Item -LiteralPath \$payloadDir -Recurse -Force
@@ -751,10 +828,46 @@ try {
     throw "direct receive-folder transfer payload did not contain files"
   }
 
-  \$targetPaths = @(Copy-PayloadFilesAtomically \$payloadDir \$manifestItems \$transferDir)
+  \$targetPaths = @()
+  \$destinationPath = \$null
+  \$destinationSource = \$null
+  \$candidates = @(
+    [pscustomobject]@{ Path = \$transferDir; Source = \$transferSource },
+    [pscustomobject]@{ Path = \$fallbackTransferDir; Source = "configured" },
+    [pscustomobject]@{ Path = \$defaultTransferDir; Source = "default" }
+  )
+  if (\$transferSource -eq "clipboard-cache") {
+    \$candidates = @([pscustomobject]@{ Path = \$transferDir; Source = \$transferSource })
+  }
+  \$seen = @{}
+  \$lastError = \$null
+  foreach (\$candidate in \$candidates) {
+    if ([string]::IsNullOrWhiteSpace([string]\$candidate.Path)) { continue }
+    \$key = ([string]\$candidate.Path).TrimEnd('\\').ToLowerInvariant()
+    if (\$seen.ContainsKey(\$key)) { continue }
+    \$seen[\$key] = \$true
+    try {
+      \$targetPaths = @(Copy-PayloadFilesAtomically \$payloadDir \$manifestItems ([string]\$candidate.Path))
+      \$destinationPath = [string]\$candidate.Path
+      \$destinationSource = [string]\$candidate.Source
+      if (\$destinationSource -ne \$transferSource) {
+        Write-DirectTransferLog ("Direct transfer destination fallback selected: {0} {1}" -f \$destinationSource, \$destinationPath)
+      }
+      break
+    } catch {
+      \$lastError = \$_.Exception.Message
+      Write-DirectTransferLog ("Direct transfer destination failed: {0} {1}: {2}" -f \$candidate.Source, \$candidate.Path, \$lastError)
+    }
+  }
+  if (\$null -eq \$destinationPath) {
+    throw ("all transfer destinations failed: {0}" -f \$lastError)
+  }
   if (\$targetPaths.Count -ne \$manifestItems.Count) {
     throw "direct receive-folder transfer copied \$(\$targetPaths.Count) of \$(\$manifestItems.Count) item(s)"
   }
+
+  \$destinationPath = Split-Path -Parent ([string]\$targetPaths[0])
+  Write-DirectTransferLog ("Mac -> Windows direct files saved to {0}: {1}" -f \$destinationPath, ([string]::Join("; ", \$targetPaths)))
 
   \$clipboardReady = if (Request-FileDropClipboard \$manifest.id @(\$targetPaths)) { "yes" } else { "no" }
   \$archiveHash = (Get-FileHash -LiteralPath \$zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -767,7 +880,10 @@ try {
     "files=\$fileCount",
     "imported_paths=\$(\$targetPaths.Count)",
     "clipboard_ready=\$clipboardReady",
-    "direct_transfer=yes"
+    "direct_transfer=yes",
+    "destination_source=\$destinationSource",
+    "destination_path=\$destinationPath",
+    "destination_path_b64=\$(ConvertTo-StateBase64 \$destinationPath)"
   )
 
   for (\$i = 0; \$i -lt \$targetPaths.Count; \$i++) {
@@ -832,7 +948,7 @@ cleanup_remote_direct_script() {
 
 cleanup_remote_direct_artifacts() {
   ssh "${ssh_opts[@]}" "$WINDOWS_SSH" \
-    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_direct_zip}', '${remote_direct_tmp}', '${remote_direct_script}', '${remote_dir}/direct-clipboard-request.txt', '${remote_dir}/direct-clipboard-response.txt', '${remote_dir}/direct-mac-payload' -Recurse -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
+    "powershell.exe -NoProfile -NonInteractive -Command \"Remove-Item -LiteralPath '${remote_direct_zip}', '${remote_direct_tmp}', '${remote_direct_script}', '${remote_dir}/direct-clipboard-request.txt', '${remote_dir}/direct-clipboard-response.txt', '${remote_destination_request}', '${remote_destination_response}', '${remote_dir}/direct-mac-payload' -Recurse -Force -ErrorAction SilentlyContinue\"" >/dev/null 2>&1 || true
 }
 
 if [[ "$(normalize_yes_no "${MOONLIGHT_SEND_FILES_ACK_PATH_STATE_SELF_TEST:-no}")" == "yes" ]]; then
@@ -893,7 +1009,11 @@ zip_payload "$payload_dir" "$zip_path"
 tcp_ack_state=""
 transport=""
 if [[ "$oversized_payload" == "yes" ]]; then
-  windows_import_state="$(send_direct_to_windows_receive_folder "$zip_path")"
+  requested_transfer_state="$(request_windows_transfer_destination 2>/dev/null || true)"
+  requested_transfer_dir="$(printf '%s\n' "$requested_transfer_state" | state_value path_b64 | decode_state_b64)"
+  requested_transfer_source="$(printf '%s\n' "$requested_transfer_state" | state_value source)"
+  requested_transfer_default_dir="$(printf '%s\n' "$requested_transfer_state" | state_value default_path_b64 | decode_state_b64)"
+  windows_import_state="$(send_direct_to_windows_receive_folder "$zip_path" "$requested_transfer_dir" "$requested_transfer_source" "$requested_transfer_default_dir")"
   imported_paths="$(printf '%s\n' "$windows_import_state" | state_value imported_paths)"
   direct_state_id="$(printf '%s\n' "$windows_import_state" | state_value id)"
   direct_transfer="$(printf '%s\n' "$windows_import_state" | state_value direct_transfer)"
@@ -908,6 +1028,7 @@ if [[ "$oversized_payload" == "yes" ]]; then
   fi
   transport="ssh-direct"
   windows_import_confirmation="direct-ssh"
+  log_imported_destinations "$windows_import_state"
   imported_names_b64="$(imported_names_b64_from_state "$windows_import_state")"
   imported_summary="$(imported_names_summary "$windows_import_state" "${imported_paths:-0}")"
   imported_suffix=""
@@ -915,7 +1036,11 @@ if [[ "$oversized_payload" == "yes" ]]; then
     imported_suffix=": ${imported_summary}"
   fi
   write_transfer_result_state
-  log "File drop Mac -> Windows ${kind:-files} (${bytes}B) via ${transport}; direct receive-folder copy"
+  if [[ "$MOONLIGHT_TRANSFER_MODE" == "clipboard" ]]; then
+    log "Mac clipboard -> Windows ${kind:-files} (${bytes}B) via ${transport}; clipboard-cache copy"
+  else
+    log "File drop Mac -> Windows ${kind:-files} (${bytes}B) via ${transport}; direct receive-folder copy"
+  fi
   if [[ "$(normalize_yes_no "$clipboard_ready")" == "yes" ]]; then
     clipboard_suffix="; ready on the Windows clipboard"
   else
@@ -939,6 +1064,7 @@ clipboard_ready="yes"
 progress "Waiting for Windows receive confirmation."
 if wait_for_windows_import "$payload_id"; then
   log "File drop Mac -> Windows import confirmed via ${windows_import_confirmation:-unknown}"
+  log_imported_destinations "$windows_import_state"
   imported_paths="$(printf '%s\n' "$windows_import_state" | state_value imported_paths)"
   imported_names_b64="$(imported_names_b64_from_state "$windows_import_state")"
   imported_summary="$(imported_names_summary "$windows_import_state" "${imported_paths:-0}")"

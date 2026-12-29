@@ -3,6 +3,9 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 
+source "${script_dir}/apply-system-ssh-target.sh"
+apply_system_ssh_target
+
 ssh_alias_exists() {
   [[ -f "${HOME}/.ssh/config" ]] && awk '
     /^[[:space:]]*Host[[:space:]]/ {
@@ -28,6 +31,10 @@ WINDOWS_SSH_PORT="${WINDOWS_SSH_PORT:-}"
 WINDOWS_SSH_IDENTITY_FILE="${WINDOWS_SSH_IDENTITY_FILE:-}"
 WINDOWS_SSH_USER="${WINDOWS_SSH_USER:-}"
 WINDOWS_SSH_AUTH_METHOD="${WINDOWS_SSH_AUTH_METHOD:-config}"
+if [[ "$WINDOWS_SSH_AUTH_METHOD" == "unavailable" ]]; then
+  echo "SSH configuration / agent authentication is unavailable for this host." >&2
+  exit 1
+fi
 WINDOWS_SSH_BATCH_MODE="${WINDOWS_SSH_BATCH_MODE:-yes}"
 if [[ "$WINDOWS_SSH_AUTH_METHOD" == "password" ]]; then
   export SSH_ASKPASS="${SSH_ASKPASS:-${script_dir}/ssh-keychain-askpass.sh}"
@@ -44,7 +51,7 @@ windows_interval="${MOONLIGHT_CLIPBOARD_WINDOWS_INTERVAL:-2.0}"
 max_bytes="${MOONLIGHT_CLIPBOARD_MAX_BYTES:-52428800}"
 helper_timeout_seconds="${MOONLIGHT_CLIPBOARD_HELPER_TIMEOUT_SECONDS:-20}"
 windows_fallback_max_failures="${MOONLIGHT_WINDOWS_FALLBACK_MAX_FAILURES:-3}"
-log_path="${MOONLIGHT_CLIPBOARD_LOG:-${HOME}/Library/Logs/moonlight-clipboard-sync.log}"
+log_path="${MOONLIGHT_CLIPBOARD_LOG:-${MOONLIGHT_COMPANION_LOG_DIR:-${HOME}/Library/Logs/Moonlight Companion}/moonlight-clipboard-sync.log}"
 tcp_enabled="${MOONLIGHT_CLIPBOARD_TCP_ENABLED:-${MOONLIGHT_CLIPBOARD_TCP:-yes}}"
 tcp_helper="${MOONLIGHT_CLIPBOARD_TCP_HELPER:-${runtime_dir}/mooncliptcp}"
 tcp_send_host="${MOONLIGHT_CLIPBOARD_TCP_SEND_HOST:-127.0.0.1}"
@@ -99,6 +106,10 @@ mkdir -p "$(dirname "$log_path")" "$runtime_dir"
 log() {
   printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$log_path"
 }
+
+exec 2> >(while IFS= read -r line; do
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$line" >> "$log_path"
+done)
 
 normalize_yes_no() {
   case "${1:-}" in
@@ -429,6 +440,7 @@ send_oversized_files_direct_to_windows() {
   if output="$(
     MOONLIGHT_TRANSFER_RESULT_STATE="$state_path" \
       MOONLIGHT_TRANSFER_PROGRESS_EVENTS=no \
+      MOONLIGHT_TRANSFER_MODE=clipboard \
       "$file_sender" "${source_paths[@]}" 2>&1
   )"; then
     write_latest_windows_receive_state_from_transfer_result "$state_path"
